@@ -159,19 +159,22 @@
         <div class="k-screen" id="kCameraScreen">
             <div class="k-video-wrap">
                 <video id="kVideo" autoplay muted playsinline></video>
-                <canvas id="kCanvas" style="display:none;"></canvas>
+
+                <canvas id="kFaceOverlay" style="position:absolute; top:0; left:0; width:100%; height:100%; pointer-events:none; transform: scaleX(-1);"></canvas>
 
                 <div class="k-overlay">
                     <div class="k-target" id="kTarget"></div>
                 </div>
 
                 <div class="k-liveness" id="kLiveness">
-                    <div class="k-liveness-icon"><i class="las la-eye"></i></div>
+                    <div class="k-liveness-icon">
+                        <!-- <i class="las la-eye"></i> -->
+                    </div>
                     <div class="k-liveness-text">Please BLINK</div>
                     <div class="k-liveness-sub">Look at the camera and blink</div>
-                    <div class="k-liveness-progress">
+                    <!-- <div class="k-liveness-progress">
                         <div class="k-liveness-progress-bar" id="kLivenessProgress"></div>
-                    </div>
+                    </div> -->
                 </div>
 
                 <div class="k-status" id="kStatus">
@@ -227,7 +230,10 @@
 }
 </script>
 
-<script src="{% static 'vendor/face-api/face-api.min.js' %}"></script>
+<!-- <script src="{% static 'vendor/face-api/face-api.min.js' %}"></script> -->
+
+<script src="{% static 'vendor/human/human.js' %}"></script>
+
 <script src="{% static 'js/kiosk.js' %}"></script>
 
 <script>
@@ -237,14 +243,10 @@
         reloadBtn.addEventListener('click', () => {
             console.log('[kiosk] Hard reload triggered by user');
             
-            // 1. Agar camera stream chal raha hai toh use band karo
-            if (currentStream) {
-                currentStream.getTracks().forEach(t => t.stop());
-            }
-
-            // 2. Hard Reload with Cache Buster (Timestamp add karo)
+            // Hard Reload with Cache Buster (Timestamp add karo)
+            // Browser page reload par camera khud band kar dega
             const url = new URL(window.location.href);
-            url.searchParams.set('reload', Date.now()); // Naya timestamp URL me jayega
+            url.searchParams.set('reload', Date.now()); 
             window.location.href = url.toString(); 
         });
     }

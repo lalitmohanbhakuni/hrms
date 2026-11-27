@@ -443,6 +443,7 @@ CONTENT_SECURITY_POLICY = {
         ),
         'connect-src': (
             "'self'",
+            "data:",
         ),
         'frame-ancestors': ("'none'",),  # can't be iframed
         'base-uri': ("'self'",),         # prevents base tag hijack

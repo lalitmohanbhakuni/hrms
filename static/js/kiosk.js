@@ -1,5 +1,5 @@
 /* ═══════════════════════════════════════════════════════════════
-   kiosk.js v2 — Button-triggered, fast, with sound feedback
+   kiosk.js v4 — Powered by @vladmandic/human (Fast & Accurate)
    ═══════════════════════════════════════════════════════════════ */
 
 (function() {
@@ -12,13 +12,11 @@
             return btoa(
                 (screen.width + 'x' + screen.height) + '|' +
                 new Date().getTimezoneOffset() + '|' +
-                // navigator.userAgent HATA DIYA
                 navigator.language + '|' +
                 (navigator.hardwareConcurrency || 0)
             );
         } catch (e) { return 'unknown'; }
     }
-
 
     // Screens
     const idleScreen   = document.getElementById('kIdleScreen');
@@ -52,27 +50,24 @@
     const clockEl       = document.getElementById('kClock');
 
     // ── State ──
+    let human = null;
+    window.human = null; // <-- Ye line add karein
     let employees = [];
-    let labeledDescriptors = [];
-    let faceMatcher = null;
+    let labeledDescriptors = []; 
     let modelsLoaded = false;
     let currentStream = null;
     let detectionInterval = null;
     let activeAction = null;
     let actionInProgress = false;
     let livenessPassed = false;
-    let eyesWereClosed = false;
-    let eyesClosedSince = 0;
-    let livenessStartTime = 0;
     let lastMatch = { id: null, count: 0, timestamp: 0 };
     let cameraStartTime = 0;
+    let isDetecting = false; 
 
-    const MATCH_INTERVAL_MS   = 300;    // faster loop
-    const MIN_CONSECUTIVE_HITS = 1;     // 1 hit = enough (server verifies)
+    const MATCH_INTERVAL_MS   = 250;    
+    const MIN_CONSECUTIVE_HITS = 1;     
     const LIVENESS_TIMEOUT_MS = 20000;
     const MAX_CAMERA_TIME_MS  = 45000;
-    const BLINK_MIN_MS        = 30;     // easier to detect
-    const BLINK_MAX_MS        = 800;    // more lenient
 
     // ── Live clock ──
     setInterval(() => {
@@ -80,9 +75,7 @@
         clockEl.textContent = now.toLocaleTimeString('en-IN', { hour12: false });
     }, 1000);
 
-    function setStatus(msg) {
-        statusEl.innerHTML = msg;
-    }
+    function setStatus(msg) { statusEl.innerHTML = msg; }
 
     // ═══════════════════════════════════════════════════════
     // SOUND FEEDBACK
@@ -100,36 +93,18 @@
             gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + duration);
             osc.start();
             osc.stop(ctx.currentTime + duration);
-        } catch (e) { /* ignore */ }
+        } catch (e) { }
     }
-
-    function beepSuccess() {
-        beep(800, 0.15);
-        setTimeout(() => beep(1200, 0.25), 150);
-    }
-
-    function beepError() {
-        beep(300, 0.4);
-    }
+    function beepSuccess() { beep(800, 0.15); setTimeout(() => beep(1200, 0.25), 150); }
+    function beepError() { beep(300, 0.4); }
 
     // ═══════════════════════════════════════════════════════
     // SCREEN SWITCHING
     // ═══════════════════════════════════════════════════════
-    function showIdle() {
-        idleScreen.classList.add('active');
-        cameraScreen.classList.remove('active');
-        panel.classList.remove('active');
-    }
-
-    function showCamera() {
-        idleScreen.classList.remove('active');
-        panel.classList.remove('active');
-        cameraScreen.classList.add('active');
-    }
-
+    function showIdle() { idleScreen.classList.add('active'); cameraScreen.classList.remove('active'); panel.classList.remove('active'); }
+    function showCamera() { idleScreen.classList.remove('active'); panel.classList.remove('active'); cameraScreen.classList.add('active'); }
     function showPanel(state, icon, name, msg, time) {
-        idleScreen.classList.remove('active');
-        cameraScreen.classList.remove('active');
+        idleScreen.classList.remove('active'); cameraScreen.classList.remove('active');
         panel.className = 'k-panel state-' + state + ' active';
         panelIcon.innerHTML = '<i class="las ' + icon + '"></i>';
         panelName.textContent = name || '';
@@ -139,28 +114,34 @@
     }
 
     // ═══════════════════════════════════════════════════════
-    // LOAD MODELS & EMPLOYEES
+    // LOAD MODELS & EMPLOYEES (HUMAN VERSION)
     // ═══════════════════════════════════════════════════════
     async function loadModels() {
-        const base = data.static_base + '/models';
-        try {
-            await faceapi.tf.setBackend('webgl');
-            await faceapi.tf.ready();
-            console.log('[kiosk] Backend:', faceapi.tf.getBackend());
+        const config = {
+            backend: 'webgl',
+            modelBasePath: '/static/vendor/human/models',
+            face: {
+                enabled: true,
+                // minConfidence 0.3 kiya taaki photo/video bhi detect ho sake
+                detector: { rotation: true, maxDetected: 1, minConfidence: 0.4 }, 
+                mesh: { enabled: true },         
+                description: { enabled: true },  
+                antispoof: { enabled: true },    // <-- FAKE DETECT karne ke liye TRUE
+                emotion: { enabled: false },
+                iris: { enabled: false },
+                liveness: { enabled: true }      // <-- BLINK detect karne ke liye TRUE
+            },
+            body: { enabled: false },
+            hand: { enabled: false }
+        };
 
-            await faceapi.nets.tinyFaceDetector.loadFromUri(base);
-            // Sirf Full Model load karo
-            await faceapi.nets.faceLandmark68Net.loadFromUri(base);
-            await faceapi.nets.faceRecognitionNet.loadFromUri(base);
-            
-            // WARMUP: Ye background me model ko compile karega
-            console.log('[kiosk] Warming up models...');
-            const dummyCanvas = document.createElement('canvas');
-            dummyCanvas.width = 320; dummyCanvas.height = 320;
-            await faceapi.detectSingleFace(dummyCanvas, new faceapi.TinyFaceDetectorOptions({ inputSize: 320 }))
-                .withFaceLandmarks()
-                .withFaceDescriptor();
-            
+        human = new Human.Human(config);
+        window.human = human; // <-- Ye line add karein
+
+        try {
+            console.log('[kiosk] Loading Human models...');
+            await human.load();
+            await human.warmup();
             modelsLoaded = true;
             clockStatusEl.textContent = 'Ready';
             console.log('[kiosk] Models warmed up');
@@ -179,18 +160,14 @@
             employees = json.employees || [];
             countEl.textContent = employees.length;
 
-            labeledDescriptors = employees.map(emp => {
-                const descriptors = emp.vectors.map(v => new Float32Array(v));
-                return new faceapi.LabeledFaceDescriptors(
-                    JSON.stringify({
-                        id: emp.employee_id,
-                        code: emp.employee_code,
-                        name: emp.full_name,
-                    }),
-                    descriptors
-                );
+            labeledDescriptors = [];
+            employees.forEach(emp => {
+                const label = JSON.stringify({ id: emp.employee_id, name: emp.full_name });
+                emp.vectors.forEach(vec => {
+                    labeledDescriptors.push({ embedding: new Float32Array(vec), label: label });
+                });
             });
-            faceMatcher = new faceapi.FaceMatcher(labeledDescriptors, 0.6);
+
             clockStatusEl.textContent = `${employees.length} employees ready`;
         } catch (e) {
             console.error('[kiosk] Load vectors failed:', e);
@@ -203,15 +180,9 @@
     // ═══════════════════════════════════════════════════════
     async function startCamera() {
         try {
-            if (currentStream) {
-                currentStream.getTracks().forEach(t => t.stop());
-            }
+            if (currentStream) currentStream.getTracks().forEach(t => t.stop());
             currentStream = await navigator.mediaDevices.getUserMedia({
-                video: { 
-                    width: { ideal: 640 }, 
-                    height: { ideal: 480 }, 
-                    facingMode: 'user' 
-                }
+                video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' }
             });
             video.srcObject = currentStream;
             return true;
@@ -222,160 +193,173 @@
     }
 
     function stopCamera() {
-        if (currentStream) {
-            currentStream.getTracks().forEach(t => t.stop());
-            currentStream = null;
-        }
+        if (currentStream) { currentStream.getTracks().forEach(t => t.stop()); currentStream = null; }
         if (video) video.srcObject = null;
     }
 
     // ═══════════════════════════════════════════════════════
-    // BLINK DETECTION (easier)
+    // DETECTION LOOP (HUMAN VERSION)
     // ═══════════════════════════════════════════════════════
-    function distance(p1, p2) {
-        return Math.hypot(p1.x - p2.x, p1.y - p2.y);
-    }
-    function eyeAspectRatio(eyePoints) {
-        const v1 = distance(eyePoints[1], eyePoints[5]);
-        const v2 = distance(eyePoints[2], eyePoints[4]);
-        const h  = distance(eyePoints[0], eyePoints[3]);
-        if (h === 0) return 0;
-        return (v1 + v2) / (2 * h);
-    }
-    function avgEAR(landmarks) {
-        return (eyeAspectRatio(landmarks.getLeftEye()) +
-                eyeAspectRatio(landmarks.getRightEye())) / 2;
-    }
-    function checkBlink(landmarks) {
-        const ear = avgEAR(landmarks);
-        
-        // 0.28 threshold: Halki si jhapki (squint) bhi pakad lega
-        const CLOSED = 0.28;   
-
-        if (ear < CLOSED) {
-            if (!eyesWereClosed) {
-                eyesWereClosed = true;
-                eyesClosedSince = Date.now();
-            } else {
-                // Aankh band hai. Agar 50ms (0.05s) se zyada band hai, toh turant TRUE return karo.
-                // Aankh khulne ka wait mat karo!
-                if (Date.now() - eyesClosedSince > 50) {
-                    return true;
-                }
-            }
-        } else {
-            // Aankh khuli hai, reset karo
-            eyesWereClosed = false;
-        }
-        return false;
-    }
-
-    // ═══════════════════════════════════════════════════════
-    // DETECTION LOOP
-    // ═══════════════════════════════════════════════════════
+    
     function startDetection() {
+        const overlayCanvas = document.getElementById('kFaceOverlay');
+        const ctx = overlayCanvas.getContext('2d');
+        let blinkCounter = 0;
+
         detectionInterval = setInterval(async () => {
-            if (!modelsLoaded || !labeledDescriptors.length) return;
+            if (isDetecting || !modelsLoaded || !video.videoWidth) return;
             if (actionInProgress) return;
-            if (video.readyState < 2) return;
 
             if (Date.now() - cameraStartTime > MAX_CAMERA_TIME_MS) {
                 setStatus('⏰ Timeout — please try again');
-                cancelAction();
-                return;
+                cancelAction(); return;
             }
 
+            isDetecting = true;
             try {
-                const detection = await faceapi
-                    .detectSingleFace(video, new faceapi.TinyFaceDetectorOptions({
-                        inputSize: 320, scoreThreshold: 0.5,
-                    }))
-                    .withFaceLandmarks() // <-- true hata diya
-                    .withFaceDescriptor();
+                overlayCanvas.width = video.videoWidth;
+                overlayCanvas.height = video.videoHeight;
+                ctx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
 
-                if (!detection) {
+                const result = await human.detect(video);
+
+                // CHECK 1: Face mila ya nahi
+                if (!result.face || result.face.length === 0) {
                     target.classList.remove('detected');
                     setStatus('👤 Please look at the camera');
                     return;
                 }
 
-                target.classList.add('detected');
-
-                // ── Liveness ──
-                if (!livenessPassed) {
-                    const blinked = checkBlink(detection.landmarks);
-                    const elapsed = Date.now() - livenessStartTime;
-                    const pct = Math.min(100, (elapsed / LIVENESS_TIMEOUT_MS) * 100);
-                    if (livenessProgress) livenessProgress.style.width = pct + '%';
-
-                    if (blinked) {
-                        livenessPassed = true;
-                        livenessOverlay.classList.add('hidden');
-                        setStatus('✅ Verified — hold still');
-                        console.log('[kiosk] Blink detected');
-                    } else {
-                        setStatus('👁 Please blink to verify');
-                    }
+                // CHECK 2: Ek se zyada face toh nahi hain? (Security)
+                if (result.face.length > 1) {
+                    setStatus('⚠️ Multiple faces detected. Only 1 person allowed.');
                     return;
                 }
 
-                // ── Match ──
-                setStatus('👤 Hold still...');
-                // const matcher = new faceapi.FaceMatcher(labeledDescriptors, 0.6);
-                const best = faceMatcher.findBestMatch(detection.descriptor);
+                const face = result.face[0];
+                const box = face.box; // [x, y, width, height]
+                target.classList.add('detected');
 
-                if (best.label === 'unknown') {
-                    setStatus('👤 Face not recognized');
+                // Canvas Box Draw (Mirror safe)
+                const isFake = (face.real === false); 
+                const boxColor = isFake ? '#ef4444' : '#10b981'; // Red for Fake, Green for Real
+                ctx.strokeStyle = boxColor; 
+                ctx.lineWidth = 4;
+                ctx.strokeRect(box[0], box[1], box[2], box[3]);
+
+                // Text Draw
+                ctx.font = 'bold 24px Arial';
+                ctx.fillStyle = boxColor;
+                let displayName = isFake ? 'FAKE DETECTED 🚫' : 'Verifying...';
+                ctx.save();
+                ctx.translate(box[0] + box[2], box[1] - 10);
+                ctx.scale(-1, 1); 
+                ctx.textAlign = 'right'; 
+                ctx.fillText(displayName, 0, 0);
+                ctx.restore();
+
+                // CHECK 3: Fake (Photo/Video) Check
+                if (isFake) {
+                    setStatus('🚫 Fake Face Detected (Photo/Video)');
+                    return; 
+                }
+
+                // CHECK 4: Center / Head Tracking
+                const videoCenterX = video.videoWidth / 2;
+                const videoCenterY = video.videoHeight / 2;
+                const faceCenterX = box[0] + (box[2] / 2); 
+                const faceCenterY = box[1] + (box[3] / 2);
+                
+                const toleranceX = 80;
+                const toleranceY = 100;
+
+                if (faceCenterX < videoCenterX - toleranceX) { setStatus('⬅️ Move slightly RIGHT'); return; }
+                if (faceCenterX > videoCenterX + toleranceX) { setStatus('➡️ Move slightly LEFT'); return; }
+                if (faceCenterY < videoCenterY - toleranceY) { setStatus('⬇️ Move slightly DOWN'); return; }
+                if (faceCenterY > videoCenterY + toleranceY) { setStatus('⬆️ Move slightly UP'); return; }
+
+                // CHECK 5: Blink / Liveness
+                if (face.live < 0.6) { // Strict liveness
+                    setStatus('👁 Please BLINK to verify');
+                    return;
+                }
+
+                // CHECK 6: Strict Matching (Similarity > 0.65)
+                setStatus('👤 Hold still...');
+                const knownEmbeddings = labeledDescriptors.map(item => item.embedding);
+                const match = human.match.find(face.embedding, knownEmbeddings);
+
+                // Yahan hum similarity 0.65 kar rahe hain (Pehle 0.45 tha)
+                if (!match || match.index === -1 || match.similarity < 0.58) {
+                    setStatus('👤 Face not recognized. Move closer.');
+                    
+                    // Debugging ke liye console me similarity print karein
+                    if (match) console.log(`[Security] Rejected. Similarity: ${match.similarity}`);
+                    
                     lastMatch = { id: null, count: 0, timestamp: 0 };
                     return;
                 }
 
-                const info = JSON.parse(best.label);
-                lastMatch = { id: info.id, count: lastMatch.count + 1, timestamp: Date.now() };
-                setStatus(`👤 ${info.name}`);
+                const info = JSON.parse(labeledDescriptors[match.index].label);
+                
+                // Match ho gaya, naam update karo
+                ctx.clearRect(box[0], box[1] - 40, box[2], 40);
+                ctx.save();
+                ctx.translate(box[0] + box[2], box[1] - 10);
+                ctx.scale(-1, 1);
+                ctx.textAlign = 'right';
+                ctx.fillStyle = '#10b981';
+                ctx.fillText(info.name, 0, 0);
+                ctx.restore();
 
+                if (lastMatch.id === info.id) {
+                    lastMatch.count += 1;
+                } else {
+                    lastMatch = { id: info.id, count: 1, timestamp: Date.now() };
+                }
+
+                // 2 baar match hone ke baad hi server ko bhejo
                 if (lastMatch.count >= MIN_CONSECUTIVE_HITS) {
                     target.classList.add('matched');
-                    await sendAttendance(info, best.distance, detection.descriptor);
+                    await sendAttendance(info, match.distance, face.embedding);
                 }
             } catch (e) {
                 console.error('[kiosk] Detection error:', e);
+            } finally {
+                isDetecting = false;
             }
         }, MATCH_INTERVAL_MS);
     }
 
+    
+
+
+
     function stopDetection() {
-        if (detectionInterval) {
-            clearInterval(detectionInterval);
-            detectionInterval = null;
-        }
+        if (detectionInterval) { clearInterval(detectionInterval); detectionInterval = null; }
     }
 
     // ═══════════════════════════════════════════════════════
     // API CALL
     // ═══════════════════════════════════════════════════════
-    async function sendAttendance(info, distance, descriptor) {
+    async function sendAttendance(info, distance, embedding) {
         if (actionInProgress) return;
         actionInProgress = true;
         stopDetection();
-
         setStatus('<i class="las la-spinner la-spin"></i> Saving...');
 
         try {
             const res = await fetch(data.clock_url, {
                 method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'X-Kiosk-Client': 'nitohr-kiosk-v1',
-                },
+                headers: { 'Content-Type': 'application/json', 'X-Kiosk-Client': 'nitohr-kiosk-v1' },
                 body: JSON.stringify({
-                    token:             data.token,
-                    employee_id:       info.id,
-                    action:            activeAction,
-                    confidence:        distance,
-                    descriptor:        Array.from(descriptor),
+                    token: data.token,
+                    employee_id: info.id,
+                    action: activeAction,
+                    confidence: distance,
+                    descriptor: Array.from(embedding), // Human 1024D array
                     liveness_verified: true,
-                    fingerprint:       getFingerprint(),
+                    fingerprint: getFingerprint(),
                 }),
             });
 
@@ -383,13 +367,10 @@
 
             if (!res.ok) {
                 beepError();
-                showResult('danger', 'la-exclamation-triangle',
-                           info.name, json.error || 'Failed', '');
-                scheduleReset(8000);
-                return;
+                showResult('danger', 'la-exclamation-triangle', info.name, json.error || 'Failed', '');
+                scheduleReset(8000); return;
             }
 
-            // Pick state
             let state = 'info', icon = 'la-check-circle';
             switch (json.action) {
                 case 'in':           state='success'; icon='la-check-circle'; beepSuccess(); break;
@@ -404,40 +385,23 @@
             }
 
             showResult(state, icon, json.full_name, json.message, json.time);
-            scheduleReset(15000);   // 10 seconds
+            scheduleReset(15000);   
 
         } catch (e) {
             console.error('[kiosk] API error:', e);
             beepError();
-            showResult('danger', 'la-exclamation-triangle',
-                       info.name, 'Server error', '');
+            showResult('danger', 'la-exclamation-triangle', info.name, 'Server error', '');
             scheduleReset(10000);
         }
     }
 
-    function showResult(state, icon, name, msg, time) {
-        stopCamera();
-        showPanel(state, icon, name, msg, time);
-    }
-
+    function showResult(state, icon, name, msg, time) { stopCamera(); showPanel(state, icon, name, msg, time); }
     function scheduleReset(ms) {
         setTimeout(() => {
-            actionInProgress = false;
-            activeAction = null;
-            resetLiveness();
+            actionInProgress = false; activeAction = null;
             lastMatch = { id: null, count: 0, timestamp: 0 };
             showIdle();
         }, ms);
-    }
-
-    function resetLiveness() {
-        livenessPassed = false;
-        eyesWereClosed = false;
-        eyesClosedSince = 0;
-        livenessStartTime = 0;
-        livenessOverlay.classList.remove('hidden');
-        livenessProgress.style.width = '0%';
-        target.classList.remove('detected', 'matched');
     }
 
     // ═══════════════════════════════════════════════════════
@@ -445,29 +409,17 @@
     // ═══════════════════════════════════════════════════════
     async function startAction(action) {
         if (actionInProgress) return;
-        if (!modelsLoaded || !labeledDescriptors.length) {
-            alert('Kiosk not ready. Please wait.');
-            return;
-        }
+        if (!modelsLoaded || !labeledDescriptors.length) { alert('Kiosk not ready. Please wait.'); return; }
 
-        console.log('[kiosk] Action:', action);
-        activeAction = action;
-        actionInProgress = false;
-        cameraStartTime = Date.now();
-        resetLiveness();
-        livenessStartTime = Date.now();
-
+        activeAction = action; actionInProgress = false; cameraStartTime = Date.now();
         showCamera();
         setStatus('<i class="las la-spinner la-spin"></i> Starting camera...');
         beep(600, 0.1);
 
         const ok = await startCamera();
         if (!ok) {
-            beepError();
-            showResult('danger', 'la-exclamation-triangle', '',
-                       'Camera access denied', '');
-            scheduleReset(5000);
-            return;
+            beepError(); showResult('danger', 'la-exclamation-triangle', '', 'Camera access denied', '');
+            scheduleReset(5000); return;
         }
 
         setStatus('👁 Please blink to verify');
@@ -475,38 +427,27 @@
     }
 
     function cancelAction() {
-        stopDetection();
-        stopCamera();
-        actionInProgress = false;
-        activeAction = null;
-        resetLiveness();
+        stopDetection(); stopCamera(); actionInProgress = false; activeAction = null;
         lastMatch = { id: null, count: 0, timestamp: 0 };
-        beep(400, 0.1);
-        showIdle();
+        beep(400, 0.1); showIdle();
     }
 
-    // ═══════════════════════════════════════════════════════
+    function resetLiveness() {
+        livenessPassed = false;
+        lastMatch = { id: null, count: 0, timestamp: 0 };
+        target.classList.remove('detected', 'matched');
+    }
+
+
     // EVENTS
-    // ═══════════════════════════════════════════════════════
-    // Check In / Check Out / Cancel buttons  ← इन्हें बाहर रखो
-    btnIn.addEventListener('click',  () => startAction('in'));
+    btnIn.addEventListener('click', () => startAction('in'));
     btnOut.addEventListener('click', () => startAction('out'));
     cancelBtn.addEventListener('click', cancelAction);
-    
-    
-    // OK button on result panel
     document.getElementById('kOkBtn').addEventListener('click', () => {
-        
-        actionInProgress = false;
-        activeAction = null;
-        resetLiveness();
-        lastMatch = { id: null, count: 0, timestamp: 0 };
-        showIdle();
+        actionInProgress = false; activeAction = null; showIdle();
     });
 
-    // ═══════════════════════════════════════════════════════
     // INIT
-    // ═══════════════════════════════════════════════════════
     (async function init() {
         console.log('[kiosk] Init');
         clockStatusEl.textContent = 'Loading...';

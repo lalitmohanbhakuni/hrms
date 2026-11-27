@@ -1,6 +1,5 @@
 /* ═══════════════════════════════════════════════════════════════
-   face-register.js — Guided face registration
-   Works on desktop AND mobile (no Spacebar needed)
+   face-register.js — Powered by @vladmandic/human (1024D)
    ═══════════════════════════════════════════════════════════════ */
 
 (function() {
@@ -29,19 +28,18 @@
     ];
 
     const vectors = [];
+    let human = null;
     let modelsLoaded = false;
     let capturing = false;
     let currentStream = null;
-    let cameraFacing = 'user';   // 'user' (front) or 'environment' (back)
+    let cameraFacing = 'user';
 
-    // ─── Instruction setter ───
     function setInstruction(msg, type, icon) {
         const i = icon ? `<i class="las ${icon}"></i> ` : '';
         instructionEl.innerHTML = i + msg;
         instructionEl.className = 'fr-instruction' + (type ? ' ' + type : '');
     }
 
-    // ─── Steps indicator ───
     function updateSteps() {
         steps.forEach((el, i) => {
             el.classList.remove('active', 'done');
@@ -50,25 +48,44 @@
         });
     }
 
-    // ─── Load face models ───
+    // ─── Load HUMAN models (LOCAL) ───
     async function loadModels() {
-        const base = data.static_base + '/models';
+        const config = {
+            backend: 'webgl',
+            modelBasePath: '/static/vendor/human/models', // Local path for Human models
+            face: {
+                enabled: true,
+                detector: { rotation: true, maxDetected: 1 },
+                mesh: { enabled: true },
+                description: { enabled: true }, // Generates 1024D descriptor
+                emotion: { enabled: false },
+                iris: { enabled: false },
+                antispoof: { enabled: false } // Registration me liveness ki zaroorat nahi
+            },
+            body: { enabled: false },
+            hand: { enabled: false }
+        };
+
+        human = new Human.Human(config);
+
         try {
-            await faceapi.nets.tinyFaceDetector.loadFromUri(base);
-            await faceapi.nets.faceLandmark68Net.loadFromUri(base);
-            await faceapi.nets.faceRecognitionNet.loadFromUri(base);
+            console.log('[fr] Loading Human models...');
+            await human.load();
+            // Warmup is good to prevent first-frame lag
+            await human.warmup(); 
+            
             modelsLoaded = true;
             captureBtn.disabled = false;
             updateSteps();
             setInstruction(STEPS[0].label, 'success', STEPS[0].icon);
-            console.log('[fr] Models loaded');
+            console.log('[fr] Human models loaded');
         } catch (e) {
             console.error('[fr] Model load failed:', e);
             setInstruction('Failed to load models. Please refresh.', 'error', 'la-exclamation-triangle');
         }
     }
 
-    // ─── Start camera (with facing option) ───
+    // ─── Start camera ───
     async function startCamera(facing) {
         if (currentStream) {
             currentStream.getTracks().forEach(t => t.stop());
@@ -83,14 +100,12 @@
             });
             video.srcObject = currentStream;
 
-            // Mirror only front camera
             if ((facing || cameraFacing) === 'user') {
                 camWrap.classList.add('mirror');
             } else {
                 camWrap.classList.remove('mirror');
             }
 
-            // Show camera switch if device has multiple cameras
             try {
                 const devices = await navigator.mediaDevices.enumerateDevices();
                 const videoInputs = devices.filter(d => d.kind === 'videoinput');
@@ -106,25 +121,20 @@
         }
     }
 
-    // ─── Switch camera ───
     camSwitch.addEventListener('click', async () => {
         cameraFacing = cameraFacing === 'user' ? 'environment' : 'user';
         await startCamera(cameraFacing);
     });
 
-    // ─── Continuous detection for oval color feedback ───
+    // ─── Detection loop (Oval Color) ───
     function startDetectionLoop() {
         setInterval(async () => {
-            if (!modelsLoaded || video.readyState < 2) return;
+            if (!modelsLoaded || !video.videoWidth) return;
             if (capturing) return;
 
             try {
-                const detection = await faceapi
-                    .detectSingleFace(video, new faceapi.TinyFaceDetectorOptions())
-                    .withFaceLandmarks()
-                    .withFaceDescriptor();
-
-                if (detection) {
+                const result = await human.detect(video);
+                if (result.face && result.face.length > 0) {
                     oval.classList.add('detected');
                 } else {
                     oval.classList.remove('detected');
@@ -135,7 +145,7 @@
         }, 400);
     }
 
-    // ─── Capture sample (button click) ───
+    // ─── Capture sample (Human) ───
     async function captureSample() {
         if (capturing) return;
         if (vectors.length >= REQUIRED_SAMPLES) {
@@ -148,15 +158,9 @@
         setInstruction('Capturing...', null, 'la-spinner');
 
         try {
-            const detection = await faceapi
-                .detectSingleFace(video, new faceapi.TinyFaceDetectorOptions({
-                    inputSize: 416,
-                    scoreThreshold: 0.4,
-                }))
-                .withFaceLandmarks()
-                .withFaceDescriptor();
+            const result = await human.detect(video);
 
-            if (!detection) {
+            if (!result.face || result.face.length === 0) {
                 setInstruction('No face detected. Please look at the camera.', 'error', 'la-exclamation-triangle');
                 setTimeout(() => {
                     setInstruction(STEPS[vectors.length]?.label || 'Please look at camera', 'success', STEPS[vectors.length]?.icon);
@@ -166,14 +170,17 @@
                 return;
             }
 
-            vectors.push(Array.from(detection.descriptor));
+            // Human gives 1024D embedding inside face object
+            const embedding = result.face[0].embedding;
+            
+            vectors.push(Array.from(embedding)); // Convert Float32Array to normal Array
             const idx = vectors.length;
 
             oval.classList.add('captured');
             setTimeout(() => oval.classList.remove('captured'), 400);
 
             updateSteps();
-            console.log(`[fr] Sample ${idx}/5 captured`);
+            console.log(`[fr] Sample ${idx}/5 captured (1024D)`);
 
             if (vectors.length < REQUIRED_SAMPLES) {
                 const nextStep = STEPS[vectors.length];
@@ -195,7 +202,6 @@
 
     captureBtn.addEventListener('click', captureSample);
 
-    // ─── Save button state ───
     function updateSaveState() {
         const ready = vectors.length === REQUIRED_SAMPLES
                    && consent.checked
@@ -220,9 +226,9 @@
                 },
                 body: JSON.stringify({
                     employee_id:    data.employee_id,
-                    vectors:        vectors,
+                    vectors:        vectors, // 5 vectors of 1024D each
                     consent_name:   consentName.value.trim(),
-                    model_version:  'face-api-1.0',
+                    model_version:  'human-3.3.6', // Updated Model Version
                 }),
             });
 

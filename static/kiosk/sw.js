@@ -1,13 +1,18 @@
-const CACHE = 'kiosk-v9';
+// 1. Cache version bump kiya (v9 se v10) taaki purana cache delete ho jaye
+const CACHE = 'kiosk-v10';
 
+// 2. Naye @vladmandic/human ke models add kiye (Face-API ke models hata diye)
 const FACE_MODELS = [
-  '/static/vendor/face-api/models/tiny_face_detector_model-weights_manifest.json',
-  '/static/vendor/face-api/models/tiny_face_detector_model-shard1',
-  '/static/vendor/face-api/models/face_landmark_68_model-weights_manifest.json',
-  '/static/vendor/face-api/models/face_landmark_68_model-shard1',
-  '/static/vendor/face-api/models/face_recognition_model-weights_manifest.json',
-  '/static/vendor/face-api/models/face_recognition_model-shard1',
-  '/static/vendor/face-api/models/face_recognition_model-shard2',
+  '/static/vendor/human/human.js',
+  '/static/vendor/human/models/blazeface.json',
+  '/static/vendor/human/models/blazeface.bin',
+  '/static/vendor/human/models/faceres.json',
+  '/static/vendor/human/models/faceres.bin',
+  '/static/vendor/human/models/facemesh.json',
+  '/static/vendor/human/models/facemesh.bin',
+  '/static/vendor/human/models/antispoof.json',
+  '/static/vendor/human/models/antispoof.bin',
+  // Purane face-api models yahan se hata diye gaye hain
 ];
 
 self.addEventListener('install', e => {
@@ -43,7 +48,7 @@ self.addEventListener('fetch', e => {
   const isStatic = url.pathname.startsWith('/static/');
 
   if (isStatic) {
-    // Cache-first for static assets
+    // Cache-first for static assets (includes Human models)
     e.respondWith(
       caches.match(e.request).then(hit => {
         if (hit) return hit;

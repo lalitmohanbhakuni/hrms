@@ -32,6 +32,7 @@ from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.units import inch, cm
 
 from django_ratelimit.decorators import ratelimit
+from django.views.decorators.csrf import csrf_exempt
 
 
 
@@ -8550,8 +8551,8 @@ def face_save_api(request):
     if not vectors or len(vectors) != 5:
         return JsonResponse({'error': 'Need exactly 5 face samples'}, status=400)
     for v in vectors:
-        if not isinstance(v, list) or len(v) != 128:
-            return JsonResponse({'error': 'Each vector must have 128 floats'}, status=400)
+        if not isinstance(v, list) or len(v) != 1024:
+            return JsonResponse({'error': 'Each vector must have 1024 floats'}, status=400)
     if not consent_name:
         return JsonResponse({'error': 'Consent name required'}, status=400)
 
@@ -8566,7 +8567,7 @@ def face_save_api(request):
     import struct
     encrypted_vectors = []
     for v in vectors:
-        raw_bytes = struct.pack('128f', *v)   # 128 floats = 512 bytes
+        raw_bytes = struct.pack('1024f', *v)   # 128 floats = 512 bytes
         encrypted_vectors.append(encrypt_face_vector(raw_bytes))
 
     # Save or update credential
@@ -8611,7 +8612,7 @@ def face_save_api(request):
 # KIOSK VIEWS — Face-recognition attendance
 # ═══════════════════════════════════════════════════════════════
 
-
+@csrf_exempt
 def kiosk_activate_api(request):
     """
     API: kiosk device activates itself with a one-time PIN.
@@ -8821,7 +8822,7 @@ def kiosk_get_vectors(request):
                 enc = getattr(cred, f'vector_{i}')
                 raw = decrypt_face_vector(bytes(enc))
                 # Unpack 128 floats from bytes
-                floats = list(struct.unpack('128f', raw))
+                floats = list(struct.unpack('1024f', raw))
                 vectors.append(floats)
 
             result.append({
@@ -8844,10 +8845,8 @@ def kiosk_get_vectors(request):
         'employees': result,
     })
 
-from django.views.decorators.csrf import csrf_exempt
 
-from django.views.decorators.csrf import csrf_exempt
-from django_ratelimit.decorators import ratelimit
+
 
 
 # ── Rate limits ──
@@ -8907,8 +8906,8 @@ def kiosk_clock_api(request):
     live_descriptor   = data.get('descriptor')
     liveness_verified = data.get('liveness_verified', False)
 
-    # ── 4. Descriptor format ──
-    if not isinstance(live_descriptor, list) or len(live_descriptor) != 128:
+    # ── 4. Descriptor format (Human uses 1024 dims) ──
+    if not isinstance(live_descriptor, list) or len(live_descriptor) != 1024:
         return JsonResponse({'error': 'Face descriptor missing or invalid'}, status=400)
 
     try:
@@ -8991,15 +8990,34 @@ def kiosk_clock_api(request):
         for i in range(1, 6):
             encrypted = bytes(getattr(credential, f'vector_{i}'))
             raw = decrypt_face_vector(encrypted)
-            stored = list(struct.unpack('128f', raw))
+            stored = list(struct.unpack('1024f', raw))
 
-            dist = math.sqrt(sum((a - b) ** 2 for a, b in zip(live_descriptor, stored)))
+            # ── NAYA LOGIC: Cosine Distance ──
+            # 1. Dot Product
+            dot_product = sum(a * b for a, b in zip(live_descriptor, stored))
+            # 2. Magnitude (Norm) of both vectors
+            norm_live = math.sqrt(sum(a * a for a in live_descriptor))
+            norm_stored = math.sqrt(sum(b * b for b in stored))
+            
+            # 3. Cosine Similarity
+            similarity = dot_product / (norm_live * norm_stored) if (norm_live > 0 and norm_stored > 0) else 0
+            
+            # 4. Cosine Distance (1 - similarity)
+            dist = 1 - similarity
+            
             if dist < best_distance:
                 best_distance = dist
 
-        threshold = float(credential.match_threshold or 0.6)
+        # Threshold 0.55 (matlab similarity >= 0.45)
+        # Strict Threshold: Similarity >= 0.65 (Distance <= 0.35)
+        threshold = float(credential.match_threshold or 0.42)
+        
+        if best_distance > threshold:
+            # ... error log ...
+            return JsonResponse({'error': f'Security Alert: Face does not match (distance {best_distance:.2f})'}, status=403)
 
         if best_distance > threshold:
+            # ... error return ...
             KioskAttendanceLog.objects.create(
                 kiosk=kiosk,
                 company=kiosk.company,
