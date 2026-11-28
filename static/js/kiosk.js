@@ -65,7 +65,7 @@
     let isDetecting = false; 
 
     const MATCH_INTERVAL_MS   = 250;    
-    const MIN_CONSECUTIVE_HITS = 1;     
+    const MIN_CONSECUTIVE_HITS = 3;     
     const LIVENESS_TIMEOUT_MS = 20000;
     const MAX_CAMERA_TIME_MS  = 45000;
 
@@ -289,13 +289,10 @@
                 const knownEmbeddings = labeledDescriptors.map(item => item.embedding);
                 const match = human.match.find(face.embedding, knownEmbeddings);
 
-                // Yahan hum similarity 0.65 kar rahe hain (Pehle 0.45 tha)
-                if (!match || match.index === -1 || match.similarity < 0.58) {
+                // STRICT MATCHING: 80% se kam par reject
+                if (!match || match.index === -1 || match.similarity < 0.80) {
                     setStatus('👤 Face not recognized. Move closer.');
-                    
-                    // Debugging ke liye console me similarity print karein
                     if (match) console.log(`[Security] Rejected. Similarity: ${match.similarity}`);
-                    
                     lastMatch = { id: null, count: 0, timestamp: 0 };
                     return;
                 }

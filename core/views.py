@@ -8522,10 +8522,12 @@ def face_save_api(request):
     Encrypts and stores.
     """
     import json
+    import struct
+    import math
     from django.http import JsonResponse
     from .utils import (
         get_user_company, face_registration_available,
-        encrypt_face_vector,
+        encrypt_face_vector, decrypt_face_vector
     )
 
     if request.method != 'POST':
@@ -8541,9 +8543,9 @@ def face_save_api(request):
         return JsonResponse({'error': 'Invalid JSON'}, status=400)
 
     employee_id = data.get('employee_id')
-    vectors = data.get('vectors')   # list of 5 lists (each 128 floats)
+    vectors = data.get('vectors')   # list of 5 lists (each 1024 floats)
     consent_name = (data.get('consent_name') or '').strip()
-    model_version = data.get('model_version', 'face-api-1.0')
+    model_version = data.get('model_version', 'human-3.3.6')
 
     # Validation
     if not employee_id:
@@ -8563,11 +8565,45 @@ def face_save_api(request):
     if not employee:
         return JsonResponse({'error': 'Employee not found'}, status=404)
 
+    # ── NAYA LOGIC: DUPLICATE FACE CHECK ──
+    # Check karo ki ye face pehle se kisi aur employee ke naam par registered toh nahi hai
+    existing_creds = FaceCredential.objects.filter(
+        company=company, is_active=True
+    ).exclude(employee=employee)
+
+    new_vec = vectors[0] # 5 me se pehla vector compare karenge
+
+    for cred in existing_creds:
+        try:
+            encrypted = bytes(getattr(cred, 'vector_1'))
+            if not encrypted:
+                continue
+            
+            raw = decrypt_face_vector(encrypted)
+            stored_vec = list(struct.unpack('1024f', raw))
+
+            # Cosine Similarity Calculate karo
+            dot_product = sum(a * b for a, b in zip(new_vec, stored_vec))
+            norm_new = math.sqrt(sum(a * a for a in new_vec))
+            norm_stored = math.sqrt(sum(b * b for b in stored_vec))
+            
+            similarity = dot_product / (norm_new * norm_stored) if (norm_new > 0 and norm_stored > 0) else 0
+
+            # Agar similarity 0.75 se zyada hai, matlab ye face pehle se hai
+            if similarity > 0.75:
+                return JsonResponse({
+                    'error': f'Duplicate Face! Yeh face pehle se {cred.employee.full_name} ({cred.employee.employee_id}) ke naam par registered hai. (Similarity: {similarity:.2f})'
+                }, status=400)
+                
+        except Exception as e:
+            # Agar kisi purane data me error aaye toh skip karo taaki naya register na ruke
+            continue
+    # ── END DUPLICATE FACE CHECK ──
+
     # Convert vectors to bytes and encrypt
-    import struct
     encrypted_vectors = []
     for v in vectors:
-        raw_bytes = struct.pack('1024f', *v)   # 128 floats = 512 bytes
+        raw_bytes = struct.pack('1024f', *v)
         encrypted_vectors.append(encrypt_face_vector(raw_bytes))
 
     # Save or update credential
@@ -8607,6 +8643,7 @@ def face_save_api(request):
         'created':      created,
         'message':      f'Face registered for {employee.full_name}',
     })
+    
 
 # ═══════════════════════════════════════════════════════════════
 # KIOSK VIEWS — Face-recognition attendance
@@ -9010,7 +9047,7 @@ def kiosk_clock_api(request):
 
         # Threshold 0.55 (matlab similarity >= 0.45)
         # Strict Threshold: Similarity >= 0.65 (Distance <= 0.35)
-        threshold = float(credential.match_threshold or 0.42)
+        threshold = float(credential.match_threshold or 0.20)
         
         if best_distance > threshold:
             # ... error log ...
