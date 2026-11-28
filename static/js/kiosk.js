@@ -384,7 +384,7 @@
             }
 
             showResult(state, icon, json.full_name, json.message, json.time);
-            scheduleReset(15000);   
+            scheduleReset(25000);   
 
         } catch (e) {
             console.error('[kiosk] API error:', e);
