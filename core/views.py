@@ -9015,46 +9015,46 @@ def kiosk_clock_api(request):
         return JsonResponse({'error': 'Employee not found'}, status=404)
 
     # ── 12. Server-side face verification ──
-    credential = FaceCredential.objects.filter(
-        employee=employee, is_active=True
-    ).first()
+    # Fetch ALL registered employees for this company to find the TRUE best match
+    all_credentials = FaceCredential.objects.filter(
+        company=kiosk.company, is_active=True
+    )
 
-    if not credential:
-        return JsonResponse({'error': 'Face not registered for this employee'}, status=404)
+    if not all_credentials.exists():
+        return JsonResponse({'error': 'No faces registered in this company'}, status=404)
+
+    best_distance = float('inf')
+    best_employee_id = None
 
     try:
-        best_distance = float('inf')
-        for i in range(1, 6):
-            encrypted = bytes(getattr(credential, f'vector_{i}'))
-            raw = decrypt_face_vector(encrypted)
-            stored = list(struct.unpack('1024f', raw))
+        # Loop through ALL employees to find who actually matches this face
+        for cred in all_credentials:
+            for i in range(1, 6):
+                try:
+                    encrypted = bytes(getattr(cred, f'vector_{i}'))
+                    if not encrypted: continue
+                    
+                    raw = decrypt_face_vector(encrypted)
+                    stored = list(struct.unpack('1024f', raw))
 
-            # ── NAYA LOGIC: Cosine Distance ──
-            # 1. Dot Product
-            dot_product = sum(a * b for a, b in zip(live_descriptor, stored))
-            # 2. Magnitude (Norm) of both vectors
-            norm_live = math.sqrt(sum(a * a for a in live_descriptor))
-            norm_stored = math.sqrt(sum(b * b for b in stored))
-            
-            # 3. Cosine Similarity
-            similarity = dot_product / (norm_live * norm_stored) if (norm_live > 0 and norm_stored > 0) else 0
-            
-            # 4. Cosine Distance (1 - similarity)
-            dist = 1 - similarity
-            
-            if dist < best_distance:
-                best_distance = dist
+                    # Cosine Distance calculation
+                    dot_product = sum(a * b for a, b in zip(live_descriptor, stored))
+                    norm_live = math.sqrt(sum(a * a for a in live_descriptor))
+                    norm_stored = math.sqrt(sum(b * b for b in stored))
+                    
+                    similarity = dot_product / (norm_live * norm_stored) if (norm_live > 0 and norm_stored > 0) else 0
+                    dist = 1 - similarity
+                    
+                    if dist < best_distance:
+                        best_distance = dist
+                        best_employee_id = cred.employee.id
+                except Exception:
+                    continue
 
-        # Threshold 0.55 (matlab similarity >= 0.45)
-        # Strict Threshold: Similarity >= 0.65 (Distance <= 0.35)
-        threshold = float(credential.match_threshold or 0.20)
-        
-        if best_distance > threshold:
-            # ... error log ...
-            return JsonResponse({'error': f'Security Alert: Face does not match (distance {best_distance:.2f})'}, status=403)
+        # STRICT THRESHOLD: 0.25 (75% similarity). Stranger yahan fail ho jayega.
+        threshold = 0.25 
 
         if best_distance > threshold:
-            # ... error return ...
             KioskAttendanceLog.objects.create(
                 kiosk=kiosk,
                 company=kiosk.company,
@@ -9065,21 +9065,21 @@ def kiosk_clock_api(request):
                 ip_address=client_ip,
             )
             return JsonResponse({
-                'error': f'Face does not match (distance {best_distance:.2f}, threshold {threshold})',
+                'error': f'Security Alert: Face does not match (distance {best_distance:.2f})',
             }, status=403)
+
+        # CRITICAL CHECK: Did the frontend send the correct employee?
+        if best_employee_id != employee.id:
+            logger.warning(f'[kiosk] SECURITY ALERT: Frontend sent ID {employee.id}, but actual best match is ID {best_employee_id}')
+            return JsonResponse({
+                'error': 'Security Alert: Face belongs to a different employee!',
+            }, status=403)
+
+        # Agar yahan tak pahunche, matlab face sahi hai aur sahi employee ka hai.
 
     except Exception as e:
         logger.error(f'[kiosk-verify] verification failed: {e}')
         return JsonResponse({'error': 'Face verification error'}, status=500)
-
-    
-    # ── 12b. Update face credential metrics ──
-    try:
-        credential.match_count = (credential.match_count or 0) + 1
-        credential.last_matched_at = timezone.now()
-        credential.save(update_fields=['match_count', 'last_matched_at'])
-    except Exception as e:
-        logger.error(f'[kiosk] credential metric update failed: {e}')
 
     # ── 13. Cooldown ──
     last_log = KioskAttendanceLog.objects.filter(

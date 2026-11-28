@@ -290,9 +290,11 @@
                 const match = human.match.find(face.embedding, knownEmbeddings);
 
                 // STRICT MATCHING: 80% se kam par reject
-                if (!match || match.index === -1 || match.similarity < 0.80) {
+                // STRICT MATCHING: Distance 0.30 se zyada matlab galat banda
+                // 0.30 distance = 70%+ similarity
+                if (!match || match.index === -1 || match.distance > 0.30) {
                     setStatus('👤 Face not recognized. Move closer.');
-                    if (match) console.log(`[Security] Rejected. Similarity: ${match.similarity}`);
+                    if (match) console.log(`[Security] Rejected. Distance: ${match.distance.toFixed(3)}`);
                     lastMatch = { id: null, count: 0, timestamp: 0 };
                     return;
                 }
