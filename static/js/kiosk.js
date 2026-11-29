@@ -294,7 +294,7 @@
                 const knownEmbeddings = labeledDescriptors.map(item => item.embedding);
                 const match = human.match.find(face.embedding, knownEmbeddings);
 
-                // Threshold 0.60 (60%): Asli insaan easily pass hoga, stranger reject hoga
+                // Check Similarity (0.0 to 1.0). 0.60 matlab 60% match.
                 if (!match || match.index === -1 || match.similarity < 0.60) {
                     setStatus('👤 Face not recognized. Move closer.');
                     if (match) console.log(`[Security] Rejected. Similarity: ${match.similarity.toFixed(3)}`);
