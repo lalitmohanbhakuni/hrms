@@ -8650,7 +8650,7 @@ def face_save_api(request):
         'created':      created,
         'message':      f'Face registered for {employee.full_name}',
     })
-    
+
 
 # ═══════════════════════════════════════════════════════════════
 # KIOSK VIEWS — Face-recognition attendance
@@ -9059,7 +9059,7 @@ def kiosk_clock_api(request):
                     continue
 
         # STRICT THRESHOLD: 0.25 (75% similarity). Stranger yahan fail ho jayega.
-        threshold = 0.25 
+        threshold = 0.30
 
         if best_distance > threshold:
             KioskAttendanceLog.objects.create(

@@ -65,7 +65,7 @@
     let isDetecting = false; 
 
     const MATCH_INTERVAL_MS   = 250;    
-    const MIN_CONSECUTIVE_HITS = 3;     
+    const MIN_CONSECUTIVE_HITS = 5;     
     const LIVENESS_TIMEOUT_MS = 20000;
     const MAX_CAMERA_TIME_MS  = 45000;
 
@@ -284,7 +284,7 @@
                 if (faceCenterY > videoCenterY + toleranceY) { setStatus('⬆️ Move slightly UP'); return; }
 
                 // CHECK 5: Blink / Liveness
-                if (face.live < 0.6) { // Strict liveness
+                if (face.live < 0.4) { // Thoda loose kiya taaki asli banda na atke
                     setStatus('👁 Please BLINK to verify');
                     return;
                 }
@@ -295,11 +295,10 @@
                 const match = human.match.find(face.embedding, knownEmbeddings);
 
                 // STRICT MATCHING: 80% se kam par reject
-                // STRICT MATCHING: Distance 0.30 se zyada matlab galat banda
-                // 0.30 distance = 70%+ similarity
-                if (!match || match.index === -1 || match.distance > 0.38) {
+                // STRICT MATCHING: Similarity 0.65 (65%) se kam par reject
+                if (!match || match.index === -1 || match.similarity < 0.70) {
                     setStatus('👤 Face not recognized. Move closer.');
-                    if (match) console.log(`[Security] Rejected. Distance: ${match.distance.toFixed(3)}`);
+                    if (match) console.log(`[Security] Rejected. Similarity: ${match.similarity.toFixed(3)}`);
                     lastMatch = { id: null, count: 0, timestamp: 0 };
                     return;
                 }
