@@ -120,6 +120,11 @@
         const config = {
             backend: 'webgl',
             modelBasePath: '/static/vendor/human/models',
+            filter: { 
+                enabled: true, 
+                equalization: true,
+                autoBrightness: true
+            },
             face: {
                 enabled: true,
                 // minConfidence 0.3 kiya taaki photo/video bhi detect ho sake
@@ -292,7 +297,7 @@
                 // STRICT MATCHING: 80% se kam par reject
                 // STRICT MATCHING: Distance 0.30 se zyada matlab galat banda
                 // 0.30 distance = 70%+ similarity
-                if (!match || match.index === -1 || match.distance > 0.30) {
+                if (!match || match.index === -1 || match.distance > 0.38) {
                     setStatus('👤 Face not recognized. Move closer.');
                     if (match) console.log(`[Security] Rejected. Distance: ${match.distance.toFixed(3)}`);
                     lastMatch = { id: null, count: 0, timestamp: 0 };

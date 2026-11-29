@@ -8511,14 +8511,12 @@ def face_manage(request, user_id):
     return render(request, 'face/manage.html', context)
 
 
-
 @login_required
 @hr_admin_required
 @company_required
 def face_save_api(request):
     """
     API endpoint: receives 5 face vectors from the client
-    (client-side face-api.js generates them).
     Encrypts and stores.
     """
     import json
@@ -8547,16 +8545,29 @@ def face_save_api(request):
     consent_name = (data.get('consent_name') or '').strip()
     model_version = data.get('model_version', 'human-3.3.6')
 
-    # Validation
+    # ── 1. Basic Validation ──
     if not employee_id:
         return JsonResponse({'error': 'employee_id required'}, status=400)
+    
     if not vectors or len(vectors) != 5:
         return JsonResponse({'error': 'Need exactly 5 face samples'}, status=400)
+        
     for v in vectors:
         if not isinstance(v, list) or len(v) != 1024:
             return JsonResponse({'error': 'Each vector must have 1024 floats'}, status=400)
+            
     if not consent_name:
         return JsonResponse({'error': 'Consent name required'}, status=400)
+
+    # ── 2. Quality Check (Blurry/Dark Photo Prevention) ──
+    # Standard Deviation check using math (Numpy ki zaroorat nahi hai)
+    for i, v in enumerate(vectors):
+        mean = sum(v) / len(v)
+        variance = sum((x - mean) ** 2 for x in v) / len(v)
+        std_dev = math.sqrt(variance)
+        
+        if std_dev < 0.01: 
+            return JsonResponse({'error': f'Face sample {i+1} is too blurry or dark. Please re-register in better light.'}, status=400)
 
     # Employee must belong to this company
     employee = EmployeeProfile.objects.filter(
@@ -8565,13 +8576,12 @@ def face_save_api(request):
     if not employee:
         return JsonResponse({'error': 'Employee not found'}, status=404)
 
-    # ── NAYA LOGIC: DUPLICATE FACE CHECK ──
-    # Check karo ki ye face pehle se kisi aur employee ke naam par registered toh nahi hai
+    # ── 3. DUPLICATE FACE CHECK ──
     existing_creds = FaceCredential.objects.filter(
         company=company, is_active=True
     ).exclude(employee=employee)
 
-    new_vec = vectors[0] # 5 me se pehla vector compare karenge
+    new_vec = vectors[0] 
 
     for cred in existing_creds:
         try:
@@ -8582,31 +8592,28 @@ def face_save_api(request):
             raw = decrypt_face_vector(encrypted)
             stored_vec = list(struct.unpack('1024f', raw))
 
-            # Cosine Similarity Calculate karo
+            # Cosine Similarity
             dot_product = sum(a * b for a, b in zip(new_vec, stored_vec))
             norm_new = math.sqrt(sum(a * a for a in new_vec))
             norm_stored = math.sqrt(sum(b * b for b in stored_vec))
             
             similarity = dot_product / (norm_new * norm_stored) if (norm_new > 0 and norm_stored > 0) else 0
 
-            # Agar similarity 0.75 se zyada hai, matlab ye face pehle se hai
             if similarity > 0.75:
                 return JsonResponse({
-                    'error': f'Duplicate Face! Yeh face pehle se {cred.employee.full_name} ({cred.employee.employee_id}) ke naam par registered hai. (Similarity: {similarity:.2f})'
+                    'error': f'Duplicate Face! Yeh face pehle se {cred.employee.full_name} ({cred.employee.employee_id}) ke naam par registered hai.'
                 }, status=400)
                 
         except Exception as e:
-            # Agar kisi purane data me error aaye toh skip karo taaki naya register na ruke
             continue
-    # ── END DUPLICATE FACE CHECK ──
 
-    # Convert vectors to bytes and encrypt
+    # ── 4. Convert vectors to bytes and encrypt ──
     encrypted_vectors = []
     for v in vectors:
         raw_bytes = struct.pack('1024f', *v)
         encrypted_vectors.append(encrypt_face_vector(raw_bytes))
 
-    # Save or update credential
+    # ── 5. Save or update credential ──
     credential, created = FaceCredential.objects.update_or_create(
         employee=employee,
         defaults={
@@ -8622,7 +8629,7 @@ def face_save_api(request):
         },
     )
 
-    # Consent record
+    # ── 6. Consent record ──
     from django.utils import timezone
     FaceRegistrationConsent.objects.update_or_create(
         employee=employee,
