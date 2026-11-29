@@ -65,7 +65,7 @@
     let isDetecting = false; 
 
     const MATCH_INTERVAL_MS   = 250;    
-    const MIN_CONSECUTIVE_HITS = 5;     
+    const MIN_CONSECUTIVE_HITS = 3;     
     const LIVENESS_TIMEOUT_MS = 20000;
     const MAX_CAMERA_TIME_MS  = 45000;
 
@@ -284,19 +284,18 @@
                 if (faceCenterY > videoCenterY + toleranceY) { setStatus('⬆️ Move slightly UP'); return; }
 
                 // CHECK 5: Blink / Liveness
-                if (face.live < 0.4) { // Thoda loose kiya taaki asli banda na atke
+                if (face.live !== undefined && face.live < 0.4) { 
                     setStatus('👁 Please BLINK to verify');
                     return;
                 }
 
-                // CHECK 6: Strict Matching (Similarity > 0.65)
+                // CHECK 6: Strict Matching
                 setStatus('👤 Hold still...');
                 const knownEmbeddings = labeledDescriptors.map(item => item.embedding);
                 const match = human.match.find(face.embedding, knownEmbeddings);
 
-                // STRICT MATCHING: 80% se kam par reject
-                // STRICT MATCHING: Similarity 0.65 (65%) se kam par reject
-                if (!match || match.index === -1 || match.similarity < 0.70) {
+                // Threshold 0.60 (60%): Asli insaan easily pass hoga, stranger reject hoga
+                if (!match || match.index === -1 || match.similarity < 0.60) {
                     setStatus('👤 Face not recognized. Move closer.');
                     if (match) console.log(`[Security] Rejected. Similarity: ${match.similarity.toFixed(3)}`);
                     lastMatch = { id: null, count: 0, timestamp: 0 };

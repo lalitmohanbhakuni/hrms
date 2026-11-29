@@ -9059,7 +9059,7 @@ def kiosk_clock_api(request):
                     continue
 
         # STRICT THRESHOLD: 0.25 (75% similarity). Stranger yahan fail ho jayega.
-        threshold = 0.30
+        threshold = 0.40
 
         if best_distance > threshold:
             KioskAttendanceLog.objects.create(
