@@ -205,7 +205,6 @@
     // ═══════════════════════════════════════════════════════
     // DETECTION LOOP (HUMAN VERSION)
     // ═══════════════════════════════════════════════════════
-    
     function startDetection() {
         const overlayCanvas = document.getElementById('kFaceOverlay');
         const ctx = overlayCanvas.getContext('2d');
@@ -235,7 +234,7 @@
                     return;
                 }
 
-                // CHECK 2: Ek se zyada face toh nahi hain? (Security)
+                // CHECK 2: Ek se zyada face toh nahi hain?
                 if (result.face.length > 1) {
                     setStatus('⚠️ Multiple faces detected. Only 1 person allowed.');
                     return;
@@ -246,15 +245,28 @@
                 target.classList.add('detected');
 
                 // ── CHECK 3: FACE SIZE (Door se check-in na ho) ──
-                // Agar face camera frame me bahut chhota hai (door se khada hai), toh reject karo
                 if (box[2] < 120) {
                     setStatus('🚶 Please come closer to the camera.');
                     return;
                 }
 
-                // Canvas Box Draw (Mirror safe)
+                // ── CHECK 4: OCCLUSION DETECTION (Hand/Mask check) ──
+                // Normal face ki height width se zyada hoti hai (H > W).
+                // Agar koi aadha chehra chhupayega, toh box chaudi (W > H) ho jayegi.
+                if (box[2] > box[3]) {
+                    setStatus('🚫 Face covered. Please show your full face.');
+                    return; 
+                }
+
+                // Human mesh check (Agar chehre ke points missing hain matlab kuch chhipa hai)
+                if (!face.mesh || face.mesh.length === 0) {
+                    setStatus('🚫 Face partially covered. Please remove hands/masks.');
+                    return;
+                }
+
+                // Canvas Box Draw
                 const isFake = (face.real === false); 
-                const boxColor = isFake ? '#ef4444' : '#10b981'; // Red for Fake, Green for Real
+                const boxColor = isFake ? '#ef4444' : '#10b981';
                 ctx.strokeStyle = boxColor; 
                 ctx.lineWidth = 4;
                 ctx.strokeRect(box[0], box[1], box[2], box[3]);
@@ -270,13 +282,13 @@
                 ctx.fillText(displayName, 0, 0);
                 ctx.restore();
 
-                // CHECK 4: Fake (Photo/Video) Check
+                // CHECK 5: Fake (Photo/Video) Check
                 if (isFake) {
-                    setStatus('🚫 Fake Face Detected (Photo/Video)');
+                    setStatus('🚫 Fake Face Detected');
                     return; 
                 }
 
-                // CHECK 5: Center / Head Tracking
+                // CHECK 6: Center / Head Tracking
                 const videoCenterX = video.videoWidth / 2;
                 const videoCenterY = video.videoHeight / 2;
                 const faceCenterX = box[0] + (box[2] / 2); 
@@ -290,17 +302,16 @@
                 if (faceCenterY < videoCenterY - toleranceY) { setStatus('⬇️ Move slightly DOWN'); return; }
                 if (faceCenterY > videoCenterY + toleranceY) { setStatus('⬆️ Move slightly UP'); return; }
 
-                // CHECK 6: Blink / Liveness
+                // CHECK 7: Blink / Liveness
                 if (face.live !== undefined && face.live < 0.4) { 
                     setStatus('👁 Please BLINK to verify');
                     return;
                 }
 
-                // ── CHECK 7: SMART MATCHING (Top-2 Confusion Check) ──
+                // ── CHECK 8: SMART MATCHING (Top-2 Confusion Check) ──
                 setStatus('👤 Hold still...');
                 
                 let matches = [];
-                // Saare employees ke saath similarity calculate karo
                 for (let i = 0; i < labeledDescriptors.length; i++) {
                     try {
                         const sim = human.match.similarity(face.embedding, labeledDescriptors[i].embedding);
@@ -310,22 +321,20 @@
                     }
                 }
 
-                // Matches ko best se worst sort karo
                 matches.sort((a, b) => b.similarity - a.similarity);
 
                 const bestMatch = matches[0];
                 const secondBestMatch = matches.length > 1 ? matches[1] : null;
 
-                // Condition 1: Best match 75% se zyada hona chahiye
-                if (!bestMatch || bestMatch.similarity < 0.75) {
+                // Condition 1: STRICT THRESHOLD 0.82 (82% se kam matlab reject)
+                if (!bestMatch || bestMatch.similarity < 0.82) {
                     setStatus('👤 Face not recognized. Move closer.');
                     if (bestMatch) console.log(`[Security] Rejected. Low Similarity: ${bestMatch.similarity.toFixed(3)}`);
                     lastMatch = { id: null, count: 0, timestamp: 0 };
                     return;
                 }
 
-                // Condition 2: CONFUSION CHECK (Stranger pakadne ka masterstroke)
-                // Agar dusra match best match ke bahut paas hai (5% ke andar), matlab AI confuse hai
+                // Condition 2: CONFUSION CHECK (Agar top 2 matches 5% ke andar hain)
                 if (secondBestMatch && (bestMatch.similarity - secondBestMatch.similarity) < 0.05) {
                     setStatus('⚠️ Face confused. Look straight.');
                     console.log(`[Security] Confusion! Best: ${bestMatch.similarity.toFixed(3)}, Second: ${secondBestMatch.similarity.toFixed(3)}`);
@@ -333,10 +342,9 @@
                     return;
                 }
 
-                // Agar dono condition pass ho gayi, matlab 100% yahi banda hai
+                // Agar sab pass ho gaya
                 const info = JSON.parse(labeledDescriptors[bestMatch.index].label);
                 
-                // Match ho gaya, naam update karo
                 ctx.clearRect(box[0], box[1] - 40, box[2], 40);
                 ctx.save();
                 ctx.translate(box[0] + box[2], box[1] - 10);
@@ -352,10 +360,9 @@
                     lastMatch = { id: info.id, count: 1, timestamp: Date.now() };
                 }
 
-                // 3 baar lagatar match hone ke baad hi server ko bhejo (MIN_CONSECUTIVE_HITS = 3)
+                // 3 baar lagatar match hone ke baad hi server ko bhejo
                 if (lastMatch.count >= MIN_CONSECUTIVE_HITS) {
                     target.classList.add('matched');
-                    // Note: Ab hum bestMatch.distance ki jagah similarity bhej rahe hain, par server ko farak nahi padega
                     await sendAttendance(info, bestMatch.similarity, face.embedding);
                 }
             } catch (e) {
@@ -365,6 +372,7 @@
             }
         }, MATCH_INTERVAL_MS);
     }
+
 
     
 
