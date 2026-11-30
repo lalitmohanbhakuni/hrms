@@ -55,7 +55,7 @@
             modelBasePath: '/static/vendor/human/models', // Local path for Human models
             face: {
                 enabled: true,
-                detector: { rotation: true, maxDetected: 1 },
+                detector: { rotation: true, maxDetected: 1, minConfidence: 0.80 },
                 mesh: { enabled: true },
                 description: { enabled: true }, // Generates 1024D descriptor
                 emotion: { enabled: false },

@@ -53,7 +53,8 @@
     let human = null;
     window.human = null; // <-- Ye line add karein
     let employees = [];
-    let labeledDescriptors = []; 
+    let descriptorVectors = []; // Flat array of Float32Array
+    let descriptorMeta = [];    // Parallel array for ID and Name 
     let modelsLoaded = false;
     let currentStream = null;
     let detectionInterval = null;
@@ -120,15 +121,10 @@
         const config = {
             backend: 'webgl',
             modelBasePath: '/static/vendor/human/models',
-            filter: { 
-                enabled: true, 
-                equalization: true,
-                autoBrightness: true
-            },
             face: {
                 enabled: true,
                 // minConfidence 0.3 kiya taaki photo/video bhi detect ho sake
-                detector: { rotation: true, maxDetected: 1, minConfidence: 0.4 }, 
+                detector: { rotation: true, maxDetected: 1, minConfidence: 0.80 }, 
                 mesh: { enabled: true },         
                 description: { enabled: true },  
                 antispoof: { enabled: true },    // <-- FAKE DETECT karne ke liye TRUE
@@ -165,11 +161,13 @@
             employees = json.employees || [];
             countEl.textContent = employees.length;
 
-            labeledDescriptors = [];
+            descriptorVectors = [];
+            descriptorMeta = [];
             employees.forEach(emp => {
-                const label = JSON.stringify({ id: emp.employee_id, name: emp.full_name });
+                const meta = { id: emp.employee_id, name: emp.full_name };
                 emp.vectors.forEach(vec => {
-                    labeledDescriptors.push({ embedding: new Float32Array(vec), label: label });
+                    descriptorVectors.push(new Float32Array(vec));
+                    descriptorMeta.push(meta); // Same index par meta save hoga
                 });
             });
 
@@ -309,22 +307,32 @@
                 }
 
                 // ── CHECK 8: SMART MATCHING (Top-2 Confusion Check) ──
+                // ── CHECK 7: STRICT MATCHING (Bug Report Fix) ──
                 setStatus('👤 Hold still...');
                 
-                let matches = [];
-                for (let i = 0; i < labeledDescriptors.length; i++) {
-                    try {
-                        const sim = human.match.similarity(face.embedding, labeledDescriptors[i].embedding);
-                        matches.push({ index: i, similarity: sim });
-                    } catch (e) {
-                        continue;
-                    }
+                // 1. Quality Checks
+                if (face.boxScore < 0.85) {
+                    setStatus('👤 Poor lighting. Please look straight.');
+                    return;
+                }
+                if (face.real !== undefined && face.real < 0.70) {
+                    setStatus('🚫 Fake Face Detected.');
+                    return;
                 }
 
-                matches.sort((a, b) => b.similarity - a.similarity);
+                // 2. Flat Vector Array me match karo
+                const match = human.match.find(face.embedding, descriptorVectors);
 
-                const bestMatch = matches[0];
-                const secondBestMatch = matches.length > 1 ? matches[1] : null;
+                // 3. Strict Threshold (0.78)
+                if (!match || match.similarity < 0.78) {
+                    setStatus('👤 Face not recognized. Move closer.');
+                    if (match) console.log(`[Security] Rejected. Similarity: ${match.similarity.toFixed(3)}`);
+                    lastMatch = { id: null, count: 0, timestamp: 0 };
+                    return;
+                }
+
+                // 4. Meta Data se employee nikalo
+                const info = descriptorMeta[match.index];
 
                 // Condition 1: STRICT THRESHOLD 0.82 (82% se kam matlab reject)
                 if (!bestMatch || bestMatch.similarity < 0.82) {
@@ -343,7 +351,7 @@
                 }
 
                 // Agar sab pass ho gaya
-                const info = JSON.parse(labeledDescriptors[bestMatch.index].label);
+                // const info = JSON.parse(labeledDescriptors[bestMatch.index].label);
                 
                 ctx.clearRect(box[0], box[1] - 40, box[2], 40);
                 ctx.save();
@@ -363,7 +371,7 @@
                 // 3 baar lagatar match hone ke baad hi server ko bhejo
                 if (lastMatch.count >= MIN_CONSECUTIVE_HITS) {
                     target.classList.add('matched');
-                    await sendAttendance(info, bestMatch.similarity, face.embedding);
+                    await sendAttendance(info, match.similarity, face.embedding);
                 }
             } catch (e) {
                 console.error('[kiosk] Detection error:', e);
