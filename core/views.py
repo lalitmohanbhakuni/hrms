@@ -9021,8 +9021,8 @@ def kiosk_clock_api(request):
     if not employee:
         return JsonResponse({'error': 'Employee not found'}, status=404)
 
-    # ── 12. Server-side face verification ──
-    # Fetch ALL registered employees for this company to find the TRUE best match
+    # ── 12. Server-side face verification (CROSS-CHECK ALL EMPLOYEES) ──
+    # Fetch ALL registered faces for this company to find the TRUE match
     all_credentials = FaceCredential.objects.filter(
         company=kiosk.company, is_active=True
     )
@@ -9034,7 +9034,7 @@ def kiosk_clock_api(request):
     best_employee_id = None
 
     try:
-        # Loop through ALL employees to find who actually matches this face
+        # Loop through EVERY registered employee's face
         for cred in all_credentials:
             for i in range(1, 6):
                 try:
@@ -9058,14 +9058,16 @@ def kiosk_clock_api(request):
                 except Exception:
                     continue
 
-        # STRICT THRESHOLD: 0.25 (75% similarity). Stranger yahan fail ho jayega.
-        threshold = 0.40
+        # STRICT THRESHOLD: 0.30 Distance = 70% Similarity
+        # Agar stranger hai, toh best_distance 0.60+ aayega aur yahin reject ho jayega
+        threshold = 0.30 
 
         if best_distance > threshold:
+            # Log the failed attempt
             KioskAttendanceLog.objects.create(
                 kiosk=kiosk,
                 company=kiosk.company,
-                employee=employee,
+                employee=employee, # Frontend ne jiski ID bheji thi
                 action='in',
                 result='no_match',
                 confidence=best_distance,
@@ -9075,14 +9077,21 @@ def kiosk_clock_api(request):
                 'error': f'Security Alert: Face does not match (distance {best_distance:.2f})',
             }, status=403)
 
-        # CRITICAL CHECK: Did the frontend send the correct employee?
+        # CRITICAL CHECK: Did the frontend send the correct employee ID?
         if best_employee_id != employee.id:
-            logger.warning(f'[kiosk] SECURITY ALERT: Frontend sent ID {employee.id}, but actual best match is ID {best_employee_id}')
+            logger.warning(f'[kiosk] SECURITY ALERT: Frontend sent ID {employee.id}, but actual face matches ID {best_employee_id}')
             return JsonResponse({
                 'error': 'Security Alert: Face belongs to a different employee!',
             }, status=403)
 
-        # Agar yahan tak pahunche, matlab face sahi hai aur sahi employee ka hai.
+        # Agar yahan tak pahunche, matlab face 100% sahi hai aur sahi employee ka hai.
+        
+        # Update match metrics
+        credential = FaceCredential.objects.filter(employee=employee, is_active=True).first()
+        if credential:
+            credential.match_count = (credential.match_count or 0) + 1
+            credential.last_matched_at = timezone.now()
+            credential.save(update_fields=['match_count', 'last_matched_at'])
 
     except Exception as e:
         logger.error(f'[kiosk-verify] verification failed: {e}')

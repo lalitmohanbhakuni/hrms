@@ -1,5 +1,5 @@
 // 1. Cache version bump kiya (v9 se v10) taaki purana cache delete ho jaye
-const CACHE = 'kiosk-v15';
+const CACHE = 'kiosk-v16';
 
 // 2. Naye @vladmandic/human ke models add kiye (Face-API ke models hata diye)
 const FACE_MODELS = [

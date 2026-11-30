@@ -245,6 +245,13 @@
                 const box = face.box; // [x, y, width, height]
                 target.classList.add('detected');
 
+                // ── CHECK 3: FACE SIZE (Door se check-in na ho) ──
+                // Agar face camera frame me bahut chhota hai (door se khada hai), toh reject karo
+                if (box[2] < 120) {
+                    setStatus('🚶 Please come closer to the camera.');
+                    return;
+                }
+
                 // Canvas Box Draw (Mirror safe)
                 const isFake = (face.real === false); 
                 const boxColor = isFake ? '#ef4444' : '#10b981'; // Red for Fake, Green for Real
@@ -263,13 +270,13 @@
                 ctx.fillText(displayName, 0, 0);
                 ctx.restore();
 
-                // CHECK 3: Fake (Photo/Video) Check
+                // CHECK 4: Fake (Photo/Video) Check
                 if (isFake) {
                     setStatus('🚫 Fake Face Detected (Photo/Video)');
                     return; 
                 }
 
-                // CHECK 4: Center / Head Tracking
+                // CHECK 5: Center / Head Tracking
                 const videoCenterX = video.videoWidth / 2;
                 const videoCenterY = video.videoHeight / 2;
                 const faceCenterX = box[0] + (box[2] / 2); 
@@ -283,26 +290,51 @@
                 if (faceCenterY < videoCenterY - toleranceY) { setStatus('⬇️ Move slightly DOWN'); return; }
                 if (faceCenterY > videoCenterY + toleranceY) { setStatus('⬆️ Move slightly UP'); return; }
 
-                // CHECK 5: Blink / Liveness
+                // CHECK 6: Blink / Liveness
                 if (face.live !== undefined && face.live < 0.4) { 
                     setStatus('👁 Please BLINK to verify');
                     return;
                 }
 
-                // CHECK 6: Strict Matching
+                // ── CHECK 7: SMART MATCHING (Top-2 Confusion Check) ──
                 setStatus('👤 Hold still...');
-                const knownEmbeddings = labeledDescriptors.map(item => item.embedding);
-                const match = human.match.find(face.embedding, knownEmbeddings);
+                
+                let matches = [];
+                // Saare employees ke saath similarity calculate karo
+                for (let i = 0; i < labeledDescriptors.length; i++) {
+                    try {
+                        const sim = human.match.similarity(face.embedding, labeledDescriptors[i].embedding);
+                        matches.push({ index: i, similarity: sim });
+                    } catch (e) {
+                        continue;
+                    }
+                }
 
-                // Check Similarity (0.0 to 1.0). 0.60 matlab 60% match.
-                if (!match || match.index === -1 || match.similarity < 0.60) {
+                // Matches ko best se worst sort karo
+                matches.sort((a, b) => b.similarity - a.similarity);
+
+                const bestMatch = matches[0];
+                const secondBestMatch = matches.length > 1 ? matches[1] : null;
+
+                // Condition 1: Best match 75% se zyada hona chahiye
+                if (!bestMatch || bestMatch.similarity < 0.75) {
                     setStatus('👤 Face not recognized. Move closer.');
-                    if (match) console.log(`[Security] Rejected. Similarity: ${match.similarity.toFixed(3)}`);
+                    if (bestMatch) console.log(`[Security] Rejected. Low Similarity: ${bestMatch.similarity.toFixed(3)}`);
                     lastMatch = { id: null, count: 0, timestamp: 0 };
                     return;
                 }
 
-                const info = JSON.parse(labeledDescriptors[match.index].label);
+                // Condition 2: CONFUSION CHECK (Stranger pakadne ka masterstroke)
+                // Agar dusra match best match ke bahut paas hai (5% ke andar), matlab AI confuse hai
+                if (secondBestMatch && (bestMatch.similarity - secondBestMatch.similarity) < 0.05) {
+                    setStatus('⚠️ Face confused. Look straight.');
+                    console.log(`[Security] Confusion! Best: ${bestMatch.similarity.toFixed(3)}, Second: ${secondBestMatch.similarity.toFixed(3)}`);
+                    lastMatch = { id: null, count: 0, timestamp: 0 };
+                    return;
+                }
+
+                // Agar dono condition pass ho gayi, matlab 100% yahi banda hai
+                const info = JSON.parse(labeledDescriptors[bestMatch.index].label);
                 
                 // Match ho gaya, naam update karo
                 ctx.clearRect(box[0], box[1] - 40, box[2], 40);
@@ -320,10 +352,11 @@
                     lastMatch = { id: info.id, count: 1, timestamp: Date.now() };
                 }
 
-                // 2 baar match hone ke baad hi server ko bhejo
+                // 3 baar lagatar match hone ke baad hi server ko bhejo (MIN_CONSECUTIVE_HITS = 3)
                 if (lastMatch.count >= MIN_CONSECUTIVE_HITS) {
                     target.classList.add('matched');
-                    await sendAttendance(info, match.distance, face.embedding);
+                    // Note: Ab hum bestMatch.distance ki jagah similarity bhej rahe hain, par server ko farak nahi padega
+                    await sendAttendance(info, bestMatch.similarity, face.embedding);
                 }
             } catch (e) {
                 console.error('[kiosk] Detection error:', e);
