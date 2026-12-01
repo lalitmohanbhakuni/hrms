@@ -374,6 +374,17 @@ def calculate_monthly_payroll(employee, year, month, salary):
     else:
         shift = employee.shift if employee.shift else None
 
+    # ── NAYA: Shift ke required minutes nikaal lo (dynamic) ──
+    required_minutes = 480 # Default 8 hours
+    if shift:
+        _mwh = int(shift.min_working_hours or 0)
+        if _mwh <= 0:
+            required_minutes = 480
+        elif _mwh < 24:
+            required_minutes = _mwh * 60 # Agar hours me save hai
+        else:
+            required_minutes = _mwh # Agar minutes me save hai
+
     # ── OT rate: auto-computed from basic × shift multiplier ──
     if shift and shift.overtime_allowed:
         # Hours per day from shift's min_working_hours
@@ -487,15 +498,28 @@ def calculate_monthly_payroll(employee, year, month, salary):
     # FIX #2 — Present days (count all "worked" statuses)
     # ═══════════════════════════════════════════════════════════════
     present_days = Decimal('0')
+    half_day_count = Decimal('0') # Naya variable
     _term_date = getattr(employee, 'terminated_at', None)
+    
     for att in attendances:
         # Skip attendance recorded AFTER the employee was terminated
         if _term_date and att.date > _term_date:
             continue
-        if att.status == 'Present':
+            
+        # 1. Present, Weekend Work, Holiday Work sabko Full Day maano
+        if att.status in ('Present', 'Weekend Work', 'Holiday Work'):
             present_days += 1
+            
+        # 2. Half-Day ko Shift ke time se compare karo
         elif att.status == 'Half-Day':
-            present_days += Decimal('0.5')
+            worked_mins = att.total_working_time.total_seconds() / 60 if att.total_working_time else 0
+            
+            # Agar unhone required time se 30 mins kam bhi kaam kiya hai, toh Full Day do
+            if worked_mins >= (required_minutes - 30):
+                present_days += 1
+            else:
+                present_days += Decimal('0.5')
+                half_day_count += 1
 
     # ── Late Coming — read from LateDeduction ledger (Phase 4) ──
     from .models import LateDeduction
@@ -599,12 +623,12 @@ def calculate_monthly_payroll(employee, year, month, salary):
     # FIX #3 — Absent days (Decimal-safe)
     # ═══════════════════════════════════════════════════════════════
     # ── Count half-days separately ──
-    half_day_count = Decimal('0')
-    for att in attendances:
-        if _term_date and att.date > _term_date:
-            continue
-        if att.status == 'Half-Day':
-            half_day_count += Decimal('1')
+    # half_day_count = Decimal('0')
+    # for att in attendances:
+    #     if _term_date and att.date > _term_date:
+    #         continue
+    #     if att.status == 'Half-Day':
+    #         half_day_count += Decimal('1')
 
     half_day_units = half_day_count * Decimal('0.5')
 
