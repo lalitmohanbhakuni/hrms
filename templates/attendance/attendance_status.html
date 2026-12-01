@@ -7,213 +7,11 @@
 
 {% block extra_head %}
 <link rel="stylesheet" href="{% static 'css/attendance.css' %}">
+
+
 {% endblock %}
 
 {% block content %} 
-
-{# ─────────── Tabs ─────────── #}
-<ul class="db-tabs">
-    <li class="nav-item">
-        <a class="nav-link active" href="{% url 'attendance_view' %}?month={{ month }}&year={{ year }}">
-            <i class="las la-chart-bar"></i> Status
-        </a>
-    </li>
-    <li class="nav-item">
-        <a class="nav-link" href="{% url 'regularize_request_list' %}">
-            <i class="fas fa-clipboard-list"></i> Regularize Requests
-        </a>
-    </li>
-</ul>
-
-{# ─────────── Stats ─────────── #}
-<div class="row g-3 mb-4">
-    <div class="col">
-        <div class="db-stat">
-            <div class="db-stat-ico primary"><i class="las la-clock"></i></div>
-            <div>
-                <div class="db-stat-label">Avg Working Hours</div>
-                <div class="db-stat-value">{{ avg_working_hours }} <small>hrs</small></div>
-                <div class="db-stat-hint">{{ completed_days }} days completed</div>
-            </div>
-        </div>
-    </div>
-    <div class="col">
-        <div class="db-stat">
-            <div class="db-stat-ico success"><i class="las la-sign-in-alt"></i></div>
-            <div>
-                <div class="db-stat-label">Avg In Time</div>
-                <div class="db-stat-value">{{ avg_in_time }}</div>
-                <div class="db-stat-hint">Morning check-in</div>
-            </div>
-        </div>
-    </div>
-    <div class="col">
-        <div class="db-stat">
-            <div class="db-stat-ico danger"><i class="las la-sign-out-alt"></i></div>
-            <div>
-                <div class="db-stat-label">Avg Out Time</div>
-                <div class="db-stat-value">{{ avg_out_time }}</div>
-                <div class="db-stat-hint">Evening check-out</div>
-            </div>
-        </div>
-    </div>
-</div>
-
-{# ─────────── Section header + month nav ─────────── #}
-<div class="db-section-hd">
-    <h5 class="db-section-title">
-        <i class="las la-calendar-alt"></i>
-        {{ month_name }}
-        <span class="db-count-pill">{{ total_days }} days</span>
-    </h5>
-
-    <div class="db-month-nav">
-        <a href="?month={{ month|add:'-1' }}&year={% if month == 1 %}{{ year|add:'-1' }}{% else %}{{ year }}{% endif %}">
-            <i class="fas fa-chevron-left"></i>
-        </a>
-        <span class="current">{{ month }}/{{ year }}</span>
-        <a href="?month={{ month|add:'1' }}&year={% if month == 12 %}{{ year|add:'1' }}{% else %}{{ year }}{% endif %}">
-            <i class="fas fa-chevron-right"></i>
-        </a>
-    </div>
-</div>
-
-{# ─────────── Attendance list ─────────── #}
-<div class="db-card">
-    <div class="db-card-bd flush">
-        <div class="table-responsive">
-
-            <table class="db-table">
-                    <thead>
-                        <tr>
-                            <th>Date</th>
-                            <th>Check In</th>
-                            <th>Check Out</th>
-                            <th>Overtime</th>
-                            <th>Total Work</th>
-                            <th>Status</th>
-                            <th class="text-end">Action</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                    {% now "Y-m-d" as today %}
-                    {% for item in all_dates %}
-                        {% if item.date|date:"Y-m-d" <= today %}
-                            <tr>
-                                <td>
-                                    <div class="db-date">
-                                        <span class="db-date-day">{{ item.date|date:"d M Y" }}</span>
-                                        {% if item.is_weekend %}
-                                            <span class="db-mini-tag">Weekend</span>
-                                        {% endif %}
-                                    </div>
-                                </td>
-
-                                <td class="num">
-                                    {% if item.check_in and item.check_in != '--:--' %}
-                                        {{ item.check_in }}
-                                    {% else %}
-                                        <span class="muted">--:--</span>
-                                    {% endif %}
-                                </td>
-
-                                <td class="num">
-                                    {% if item.check_out and item.check_out != '--:--' %}
-                                        {{ item.check_out }}
-                                    {% else %}
-                                        <span class="muted">--:--</span>
-                                    {% endif %}
-                                </td>
-
-                                <td>
-                                    {% if item.overtime and item.overtime != '--:--' %}
-                                        <span class="db-badge-soft warning" style="color: #4f46e5; background-color: #eee;"> <i class="las la-business-time" style="color: #4f46e5;"></i> &nbsp; {{ item.overtime }}</span>
-                                    {% else %}
-                                        <span class="muted">--</span>
-                                    {% endif %}
-
-                                    
-
-                                </td>
-
-                                <td class="num">
-                                    {% if item.status == 'Missing Checkout' or item.status == 'Under Review' or item.status == 'Incomplete' %}
-                                        <span class="muted">—</span>
-                                    {% else %}
-                                        {{ item.work_hours }}
-                                    {% endif %}
-                                </td>
-
-                                {# ─── STATUS ─── #}
-                                <td>
-                                    {% if item.status == 'Present' %}
-                                        <span class="db-status present">Present</span>
-
-                                    {% elif item.status == 'Missing Checkout' or item.status == 'Incomplete' %}
-                                        <span class="db-status" style="background:#1a1a1a;color:#ffffff;">Missing Checkout</span>
-
-                                    {% elif item.status == 'Under Review' %}
-                                        <span class="db-status" style="background:#e2e8f0;color:#475569;">Under Review</span>
-
-                                    {% elif item.status == 'Absent' %}
-                                        <span class="db-status absent">Absent</span>
-
-                                    {% elif item.status == 'On Leave' or item.status == 'leave' %}
-                                        <span class="db-status" style="background:#eef2ff;color:#4f46e5;">On Leave</span>
-
-                                    {% elif item.status == 'Half-Day' %}
-                                        <span class="db-status" style="background:#fffbeb;color:#d97706;">Half-Day</span>
-
-                                    {% elif item.status == 'Late' %}
-                                        <span class="db-status" style="background:#fffbeb;color:#d97706;">Late</span>
-
-                                    {% elif item.status == 'Early Out' %}
-                                        <span class="db-status" style="background:#f0f9ff;color:#0284c7;">Early Out</span>
-
-                                    {% else %}
-                                        <span class="db-status" style="background:#f4f6f8;color:#64748b;">{{ item.status|default:"—" }}</span>
-                                    {% endif %}
-
-                                    {% if item.is_late and item.late_minutes > 0 %}
-                                    <span style="display:inline-flex;align-items:center;gap:3px;margin-left:6px;padding:2px 8px;border-radius:999px;background:#fef3c7;color:#92400e;font-size:.68rem;font-weight:600;"
-                                        title="Late by {{ item.late_minutes }} minutes">
-                                           <i class="las la-clock"></i> Late {{ item.late_minutes }}m
-                                    </span>
-                                    {% endif %}
-                                </td>
-                                {# ─── ACTION ─── #}
-                                <td class="text-end">
-                                    {% if item.status == 'Under Review' %}
-                                        <span class="text-muted small">
-                                            <i class="fas fa-hourglass-half me-1"></i> Awaiting approval
-                                        </span>
-                                    {% else %}
-                                        <a href="{% url 'regularize_request' %}?date={{ item.date|date:'Y-m-d' }}"
-                                        class="btn btn-sm btn-primary db-btn-pill">
-                                            <i class="fas fa-clock me-1"></i> Regularize
-                                        </a>
-                                    {% endif %}
-                                </td>
-                            </tr>
-                        {% endif %}
-                    {% empty %}
-                        <tr>
-                            <td colspan="7" class="db-table-empty">
-                                <div class="db-empty">
-                                    <div class="db-empty-ico"><i class="las la-inbox"></i></div>
-                                    <p class="db-empty-title">No records for this month</p>
-                                    <p class="db-empty-sub">Try a different month from the selector above.</p>
-                                </div>
-                            </td>
-                        </tr>
-                    {% endfor %}
-                </tbody>
-
-            </table>
-
-        </div>
-    </div>
-</div>
 <style>
     /* ============================================================
    Attendance — HRMS
@@ -560,6 +358,7 @@
     color: var(--db-text-muted);
     margin: 0;
 }
+.mobile-view { display: none;}
 
 /* ─────────── Responsive ─────────── */
 @media (max-width: 767.98px) {
@@ -573,7 +372,255 @@
     .db-section-title { font-size: 0.95rem; }
     .db-tabs .nav-link { padding: 7px 12px; font-size: 0.78rem; }
     .db-empty { padding: 36px 16px; }
+    .mobile-view { display: block;}
+    .mobile-viewt {
+        display: none;
+    }
 }
 </style>
+
+
+{# ─────────── Tabs ─────────── #}
+<ul class="db-tabs">
+    <li class="nav-item">
+        <a class="nav-link active" href="{% url 'attendance_view' %}?month={{ month }}&year={{ year }}">
+            <i class="las la-chart-bar"></i> Status
+        </a>
+    </li>
+    <li class="nav-item">
+        <a class="nav-link" href="{% url 'regularize_request_list' %}">
+            <i class="fas fa-clipboard-list"></i> Regularize Requests
+        </a>
+    </li>
+</ul>
+
+{# ─────────── Stats ─────────── #}
+<div class="row g-3 mb-4">
+    <div class="col">
+        <div class="db-stat">
+            <div class="db-stat-ico primary"><i class="las la-clock"></i></div>
+            <div>
+                <div class="db-stat-label">Avg Working Hours</div>
+                <div class="db-stat-value">{{ avg_working_hours }} <small>hrs</small></div>
+                <div class="db-stat-hint">{{ completed_days }} days completed</div>
+            </div>
+        </div>
+    </div>
+    <div class="col">
+        <div class="db-stat">
+            <div class="db-stat-ico success"><i class="las la-sign-in-alt"></i></div>
+            <div>
+                <div class="db-stat-label">Avg In Time</div>
+                <div class="db-stat-value">{{ avg_in_time }}</div>
+                <div class="db-stat-hint">Morning check-in</div>
+            </div>
+        </div>
+    </div>
+    <div class="col">
+        <div class="db-stat">
+            <div class="db-stat-ico danger"><i class="las la-sign-out-alt"></i></div>
+            <div>
+                <div class="db-stat-label">Avg Out Time</div>
+                <div class="db-stat-value">{{ avg_out_time }}</div>
+                <div class="db-stat-hint">Evening check-out</div>
+            </div>
+        </div>
+    </div>
+</div>
+
+{# ─────────── Section header + month nav ─────────── #}
+<div class="db-section-hd">
+    <h5 class="db-section-title">
+        <i class="las la-calendar-alt"></i>
+        {{ month_name }}
+        <span class="db-count-pill">{{ total_days }} days</span>
+    </h5>
+
+    <div class="db-month-nav">
+        <a href="?month={{ month|add:'-1' }}&year={% if month == 1 %}{{ year|add:'-1' }}{% else %}{{ year }}{% endif %}">
+            <i class="fas fa-chevron-left"></i>
+        </a>
+        <span class="current">{{ month }}/{{ year }}</span>
+        <a href="?month={{ month|add:'1' }}&year={% if month == 12 %}{{ year|add:'1' }}{% else %}{{ year }}{% endif %}">
+            <i class="fas fa-chevron-right"></i>
+        </a>
+    </div>
+</div>
+
+{# ─────────── Attendance list ─────────── #}
+<div class="db-card">
+    <div class="db-card-bd flush">
+        <div class="table-responsive">
+            <div> 
+            <table class="db-table">
+                    <thead>
+                        <tr>
+                            <th>Date</th>
+                            <th>Check In</th>
+                            <th>Check Out</th>
+                            <th>Overtime</th>
+                            <th>Total Work</th>
+                            <th class="mobile-viewt">Status</th>
+                            <th class="text-end">Action</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                    {% now "Y-m-d" as today %}
+                    {% for item in all_dates %}
+                        {% if item.date|date:"Y-m-d" <= today %}
+                            <tr>
+                                <td data-label="Date">
+                                    <div class="db-date">
+                                        <span class="db-date-day">{{ item.date|date:"d M Y" }}</span>
+                                        <div class="mobile-view">
+                                            {% if item.status == 'Present' %}
+                                                <span class="db-status present">Present</span>
+
+                                            {% elif item.status == 'Missing Checkout' or item.status == 'Incomplete' %}
+                                                <span class="db-status" style="background:#1a1a1a;color:#ffffff;">Missing Checkout</span>
+
+                                            {% elif item.status == 'Under Review' %}
+                                                <span class="db-status" style="background:#e2e8f0;color:#475569;">Under Review</span>
+
+                                            {% elif item.status == 'Absent' %}
+                                                <span class="db-status absent">Absent</span>
+
+                                            {% elif item.status == 'On Leave' or item.status == 'leave' %}
+                                                <span class="db-status" style="background:#eef2ff;color:#4f46e5;">On Leave</span>
+
+                                            {% elif item.status == 'Half-Day' %}
+                                                <span class="db-status" style="background:#fffbeb;color:#d97706;">Half-Day</span>
+
+                                            {% elif item.status == 'Late' %}
+                                                <span class="db-status" style="background:#fffbeb;color:#d97706;">Late</span>
+
+                                            {% elif item.status == 'Early Out' %}
+                                                <span class="db-status" style="background:#f0f9ff;color:#0284c7;">Early Out</span>
+
+                                            {% else %}
+                                                <span class="db-status" style="background:#f4f6f8;color:#64748b;">{{ item.status|default:"—" }}</span>
+                                            {% endif %}
+                                            
+                                            {% if item.is_late and item.late_minutes > 0 %}
+                                            <span style="display:inline-flex;align-items:center;gap:3px;margin-left:6px;padding:2px 8px;border-radius:999px;background:#fef3c7;color:#92400e;font-size:.68rem;font-weight:600;"
+                                                title="Late by {{ item.late_minutes }} minutes">
+                                                <i class="las la-clock"></i> Late {{ item.late_minutes }}m
+                                            </span>
+                                            {% endif %}
+                                            
+                                        </div>
+                                    </div>
+                                </td>
+
+                                <td data-label="Check In" class="num">
+                                    {% if item.check_in and item.check_in != '--:--' %}
+                                        {{ item.check_in }}
+                                    {% else %}
+                                        <span class="muted">--:--</span>
+                                    {% endif %}
+                                </td>
+
+                                <td data-label="Check Out" class="num">
+                                    {% if item.check_out and item.check_out != '--:--' %}
+                                        {{ item.check_out }}
+                                    {% else %}
+                                        <span class="muted">--:--</span>
+                                    {% endif %}
+                                </td>
+
+                                <td data-label="Overtime">
+                                    {% if item.overtime and item.overtime != '--:--' %}
+                                        <span class="db-badge-soft warning" style="color: #4f46e5; background-color: #eee;"> <i class="las la-business-time" style="color: #4f46e5;"></i> &nbsp; {{ item.overtime }}</span>
+                                    {% else %}
+                                        <span class="muted">--</span>
+                                    {% endif %}
+
+                                    
+
+                                </td>
+
+                                <td data-label="Status" class="num">
+                                    {% if item.status == 'Missing Checkout' or item.status == 'Under Review' or item.status == 'Incomplete' %}
+                                        <span class="muted">—</span>
+                                    {% else %}
+                                        {{ item.work_hours }}
+                                    {% endif %}
+                                </td>
+
+                                {# ─── STATUS ─── #}
+                                <td class="mobile-viewt" data-label="Status">
+                                    {% if item.status == 'Present' %}
+                                        <span class="db-status present">Present</span>
+
+                                    {% elif item.status == 'Missing Checkout' or item.status == 'Incomplete' %}
+                                        <span class="db-status" style="background:#1a1a1a;color:#ffffff;">Missing Checkout</span>
+
+                                    {% elif item.status == 'Under Review' %}
+                                        <span class="db-status" style="background:#e2e8f0;color:#475569;">Under Review</span>
+
+                                    {% elif item.status == 'Absent' %}
+                                        <span class="db-status absent">Absent</span>
+
+                                    {% elif item.status == 'On Leave' or item.status == 'leave' %}
+                                        <span class="db-status" style="background:#eef2ff;color:#4f46e5;">On Leave</span>
+
+                                    {% elif item.status == 'Half-Day' %}
+                                        <span class="db-status" style="background:#fffbeb;color:#d97706;">Half-Day</span>
+
+                                    {% elif item.status == 'Late' %}
+                                        <span class="db-status" style="background:#fffbeb;color:#d97706;">Late</span>
+
+                                    {% elif item.status == 'Early Out' %}
+                                        <span class="db-status" style="background:#f0f9ff;color:#0284c7;">Early Out</span>
+
+                                    {% else %}
+                                        <span class="db-status" style="background:#f4f6f8;color:#64748b;">{{ item.status|default:"—" }}</span>
+                                    {% endif %}
+
+                                    {% if item.is_late and item.late_minutes > 0 %}
+                                    <span style="display:inline-flex;align-items:center;gap:3px;margin-left:6px;padding:2px 8px;border-radius:999px;background:#fef3c7;color:#92400e;font-size:.68rem;font-weight:600;"
+                                        title="Late by {{ item.late_minutes }} minutes">
+                                           <i class="las la-clock"></i> Late {{ item.late_minutes }}m
+                                    </span>
+                                    {% endif %}
+                                </td>
+                                {# ─── ACTION ─── #}
+                                <td data-label="Action" class="text-end">
+                                    {% if item.status == 'Under Review' %}
+                                        <span class="text-muted small">
+                                            <i class="fas fa-hourglass-half me-1"></i> Awaiting approval
+                                        </span>
+                                    {% else %}
+                                        <a href="{% url 'regularize_request' %}?date={{ item.date|date:'Y-m-d' }}"
+                                        class="btn btn-sm btn-primary db-btn-pill">
+                                            <i class="fas fa-clock me-1"></i> Regularize
+                                        </a>
+                                    {% endif %}
+                                </td>
+                            </tr>
+                        {% endif %}
+                    {% empty %}
+                        <tr>
+                            <td colspan="7" class="db-table-empty">
+                                <div class="db-empty">
+                                    <div class="db-empty-ico"><i class="las la-inbox"></i></div>
+                                    <p class="db-empty-title">No records for this month</p>
+                                    <p class="db-empty-sub">Try a different month from the selector above.</p>
+                                </div>
+                            </td>
+                        </tr>
+                    {% endfor %}
+                </tbody>
+
+            </table>
+            </div>
+
+        </div>
+    </div>
+</div>
+
+
+
+
 
 {% endblock %}
