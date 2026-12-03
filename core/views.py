@@ -8899,42 +8899,85 @@ def kiosk_get_vectors(request):
 @csrf_exempt
 def kiosk_clock_api(request):
     """
-    API: kiosk sends a match result. Server records attendance.
     POST JSON: { token, employee_id, action, confidence, descriptor, liveness_verified }
 
-    Security layers:
-    1. Rate limiting (IP + kiosk header)
-    2. Custom header check (X-Kiosk-Client)
-    3. Token validation (device_token)
-    4. Token expiry check
-    5. Stale kiosk warning (30 days no ping)
-    6. IP allowlist (if configured on kiosk)
-    7. Liveness verification (blink)
-    8. Descriptor format validation
-    9. Server-side face verification (Euclidean distance)
-    10. Cooldown + minimum hours between in/out
-    11. Full audit logging
+    The server decides identity. Client employee_id/confidence are only hints
+    and are cross-checked against the server's own match.
     """
-    from .models import KioskDevice, EmployeeProfile, Attendance, KioskAttendanceLog, FaceCredential
+    from .models import (KioskDevice, EmployeeProfile, Attendance,
+                         KioskAttendanceLog, FaceCredential, Holiday)
+    from .utils import decrypt_face_vector
+    from django.core.cache import cache
+    from django.db import transaction
     from django.http import JsonResponse
     from django.utils import timezone
-    from .utils import decrypt_face_vector
+    from decimal import Decimal
     from datetime import timedelta
     import json
+    import time
     import struct
-    import math
     import logging
-    import ipaddress
+    import numpy as np          # pip install numpy
 
     logger = logging.getLogger(__name__)
+
+    # ── Face-match settings (can be overridden in settings.py) ──
+    from django.conf import settings
+    FACE_SIM_MIN    = getattr(settings, 'KIOSK_FACE_SIM_MIN', 0.80)     # calibrate with real data
+    FACE_SIM_MARGIN = getattr(settings, 'KIOSK_FACE_SIM_MARGIN', 0.06)
+    FACE_CACHE_TTL  = 60
+
+    def _human_similarity(live, stored_matrix, multiplier=25, vmin=0.2, vmax=0.8):
+        # Same formula as Human's match.similarity (same scale as the browser)
+        diff = stored_matrix - live
+        dist = multiplier * np.sum(diff * diff, axis=1)
+        normalized = np.maximum(0.0, 100.0 - np.sqrt(dist)) / 100.0
+        return (np.clip(normalized, vmin, vmax) - vmin) / (vmax - vmin)
+
+    def _load_company_faces(company):
+        key = f'kiosk_faces_{company.id}'
+        cached = cache.get(key)
+        if cached:
+            return cached
+        emp_ids, vectors = [], []
+        creds = FaceCredential.objects.filter(company=company, is_active=True).select_related('employee')
+        for cred in creds:
+            for i in range(1, 6):
+                try:
+                    blob = getattr(cred, f'vector_{i}')
+                    if not blob:
+                        continue
+                    raw = decrypt_face_vector(bytes(blob))
+                    vec = np.array(struct.unpack('1024f', raw), dtype=np.float32)
+                    if np.all(np.isfinite(vec)):
+                        emp_ids.append(cred.employee_id)
+                        vectors.append(vec)
+                except Exception as e:
+                    logger.error(f'[kiosk] vector decode failed cred={cred.id} slot={i}: {e}')
+        matrix = np.vstack(vectors) if vectors else np.empty((0, 1024), dtype=np.float32)
+        cache.set(key, (emp_ids, matrix), FACE_CACHE_TTL)
+        return emp_ids, matrix
+
+    def _identify_face(company, live_descriptor):
+        # Returns (best_employee_id, best_sim, second_best_sim) — per EMPLOYEE
+        emp_ids, matrix = _load_company_faces(company)
+        if matrix.shape[0] == 0:
+            return None, 0.0, 0.0
+        sims = _human_similarity(np.array(live_descriptor, dtype=np.float32), matrix)
+        per_emp = {}
+        for eid, s in zip(emp_ids, sims):
+            if s > per_emp.get(eid, -1.0):
+                per_emp[eid] = float(s)
+        ranked = sorted(per_emp.items(), key=lambda kv: kv[1], reverse=True)
+        return ranked[0][0], ranked[0][1], (ranked[1][1] if len(ranked) > 1 else 0.0)
 
     # ── 1. Method check ──
     if request.method != 'POST':
         return JsonResponse({'error': 'POST required'}, status=405)
 
-    # ── 2. Custom header check (real kiosk JS only) ──
+    # ── 2. Custom header check ──
     if request.headers.get('X-Kiosk-Client') != 'nitohr-kiosk-v1':
-        logger.warning(f'[kiosk] Rejected request from {request.META.get("REMOTE_ADDR")} — missing/incorrect X-Kiosk-Client header')
+        logger.warning(f'[kiosk] Rejected request from {request.META.get("REMOTE_ADDR")} — bad X-Kiosk-Client header')
         return JsonResponse({'error': 'Invalid client'}, status=403)
 
     # ── 3. Parse JSON ──
@@ -8943,165 +8986,137 @@ def kiosk_clock_api(request):
     except json.JSONDecodeError:
         return JsonResponse({'error': 'Invalid JSON'}, status=400)
 
-    token             = data.get('token', '').strip()
+    token             = (data.get('token') or '').strip()
     employee_id       = data.get('employee_id')
     action            = data.get('action', 'auto')
-    confidence        = data.get('confidence')
     live_descriptor   = data.get('descriptor')
     liveness_verified = data.get('liveness_verified', False)
 
-    # ── 4. Descriptor format (Human uses 1024 dims) ──
+    # ── 4. Descriptor format ──
     if not isinstance(live_descriptor, list) or len(live_descriptor) != 1024:
         return JsonResponse({'error': 'Face descriptor missing or invalid'}, status=400)
-
     try:
         live_descriptor = [float(x) for x in live_descriptor]
+        if not np.all(np.isfinite(live_descriptor)):
+            raise ValueError('non-finite')
     except (TypeError, ValueError):
         return JsonResponse({'error': 'Descriptor values invalid'}, status=400)
 
-    # ── 5. Liveness ──
+    # ── 5. Liveness flag (client-side only; cannot be verified by server) ──
     if not liveness_verified:
-        return JsonResponse({
-            'error': 'Liveness verification required. Please blink at the camera.',
-        }, status=400)
+        return JsonResponse({'error': 'Liveness verification required. Please blink at the camera.'}, status=400)
 
-    # ── 6. Kiosk token lookup ──
+    # ── 6. Kiosk token / activation / session ──
     kiosk = KioskDevice.objects.filter(device_token=token, is_active=True).first()
     if not kiosk:
         return JsonResponse({'error': 'Invalid kiosk token'}, status=403)
-
-    # ── Require activation ──
     if not kiosk.is_activated:
         return JsonResponse({'error': 'Kiosk not activated. Please enter PIN first.'}, status=403)
-
-    session_token = request.session.get('kiosk_session_token')
-    if session_token != token:
+    if request.session.get('kiosk_session_token') != token:
         return JsonResponse({'error': 'Kiosk session required. Please reload.'}, status=403)
 
     client_fp = (data.get('fingerprint') or '').strip()
     if kiosk.device_fingerprint and client_fp and client_fp != kiosk.device_fingerprint:
-        # Block mat karo, bas warning log karo. (Kyunki Chrome update hone par fingerprint change hota hai)
-        logger.warning(f'[kiosk] Fingerprint mismatch for {kiosk.name} (Allowed anyway)')
+        logger.warning(f'[kiosk] Fingerprint mismatch for {kiosk.name} (allowed anyway)')
 
     # ── 7. Token expiry ──
     kiosk_expires = getattr(kiosk, 'expires_at', None)
     if kiosk_expires and kiosk_expires < timezone.localdate():
-        logger.warning(f'[kiosk] Expired token used: {kiosk.name} (expired {kiosk_expires})')
+        logger.warning(f'[kiosk] Expired token used: {kiosk.name}')
         return JsonResponse({'error': 'Kiosk token expired. Contact HR.'}, status=403)
 
     # ── 8. Stale kiosk warning ──
     if kiosk.last_ping and (timezone.now() - kiosk.last_ping) > timedelta(days=30):
-        logger.warning(f'[kiosk] Stale kiosk accessed: {kiosk.name} (last ping {kiosk.last_ping})')
+        logger.warning(f'[kiosk] Stale kiosk accessed: {kiosk.name}')
 
-    # ── 9. IP allowlist (if configured) ──
+    # ── 9. IP allowlist ──
+    # NOTE: X-Forwarded-For can be spoofed unless your proxy overwrites it.
     client_ip = (
         request.META.get('HTTP_X_FORWARDED_FOR', '').split(',')[0].strip()
         or request.META.get('REMOTE_ADDR', '')
     )
-    allowed_ip_prefix = getattr(kiosk, 'allowed_ip_prefix', '')
-    if allowed_ip_prefix and client_ip:
-        if hasattr(kiosk, 'is_ip_allowed'):
-            try:
-                if not kiosk.is_ip_allowed(client_ip):
-                    logger.warning(f'[kiosk] IP {client_ip} not allowed for {kiosk.name}')
-                    return JsonResponse({'error': 'Kiosk not allowed from this IP'}, status=403)
-            except Exception as e:
-                logger.error(f'[kiosk] IP check error: {e}')
+    if getattr(kiosk, 'allowed_ip_prefix', '') and client_ip and hasattr(kiosk, 'is_ip_allowed'):
+        try:
+            if not kiosk.is_ip_allowed(client_ip):
+                logger.warning(f'[kiosk] IP {client_ip} not allowed for {kiosk.name}')
+                return JsonResponse({'error': 'Kiosk not allowed from this IP'}, status=403)
+        except Exception as e:
+            logger.error(f'[kiosk] IP check error: {e}')
 
-    # ── 10. Kiosk-level settings ──
+    # ── 10. Settings ──
     _min_h = getattr(kiosk, 'min_hours_before_out', None)
     MIN_HOURS_BETWEEN_IN_OUT = float(_min_h) if _min_h is not None else 2.0
     COOLDOWN_SECONDS = 300
 
-    # ── 11. Employee (must belong to kiosk's company) ──
-    employee = EmployeeProfile.objects.filter(
-        id=employee_id, company=kiosk.company, is_active=True
-    ).first()
+    # ── 11. Validate action early ──
+    if action not in ('in', 'out', 'auto'):
+        return JsonResponse({'error': 'action must be in, out, or auto'}, status=400)
 
-    if not employee:
-        return JsonResponse({'error': 'Employee not found'}, status=404)
+    # ── 12. SERVER-SIDE FACE IDENTIFICATION (the server decides who this is) ──
+    try:
+        best_emp_id, best_sim, second_sim = _identify_face(kiosk.company, live_descriptor)
+    except Exception as e:
+        logger.error(f'[kiosk-verify] identification failed: {e}')
+        return JsonResponse({'error': 'Face verification error'}, status=500)
 
-    # ── 12. Server-side face verification (CROSS-CHECK ALL EMPLOYEES) ──
-    # Fetch ALL registered faces for this company to find the TRUE match
-    all_credentials = FaceCredential.objects.filter(
-        company=kiosk.company, is_active=True
-    )
-
-    if not all_credentials.exists():
+    if best_emp_id is None:
         return JsonResponse({'error': 'No faces registered in this company'}, status=404)
 
-    best_distance = float('inf')
-    best_employee_id = None
+    # Log every score so you can calibrate thresholds from real data
+    logger.info(f'[kiosk-verify] best={best_sim:.3f} second={second_sim:.3f} '
+                f'best_emp={best_emp_id} claimed={employee_id}')
 
-    try:
-        # Loop through EVERY registered employee's face
-        for cred in all_credentials:
-            for i in range(1, 6):
-                try:
-                    encrypted = bytes(getattr(cred, f'vector_{i}'))
-                    if not encrypted: continue
-                    
-                    raw = decrypt_face_vector(encrypted)
-                    stored = list(struct.unpack('1024f', raw))
+    # The employee we trust is the one the SERVER matched, not what the browser sent
+    matched_employee = EmployeeProfile.objects.filter(
+        id=best_emp_id, company=kiosk.company, is_active=True
+    ).first()
 
-                    # Cosine Distance calculation
-                    dot_product = sum(a * b for a, b in zip(live_descriptor, stored))
-                    norm_live = math.sqrt(sum(a * a for a in live_descriptor))
-                    norm_stored = math.sqrt(sum(b * b for b in stored))
-                    
-                    similarity = dot_product / (norm_live * norm_stored) if (norm_live > 0 and norm_stored > 0) else 0
-                    dist = 1 - similarity
-                    
-                    if dist < best_distance:
-                        best_distance = dist
-                        best_employee_id = cred.employee.id
-                except Exception:
-                    continue
-
-        # STRICT THRESHOLD: 0.30 Distance = 70% Similarity
-        # Agar stranger hai, toh best_distance 0.60+ aayega aur yahin reject ho jayega
-        threshold = 0.30 
-
-        if best_distance > threshold:
-            # Log the failed attempt
+    def _log_fail(result, emp=None):
+        try:
             KioskAttendanceLog.objects.create(
-                kiosk=kiosk,
-                company=kiosk.company,
-                employee=employee, # Frontend ne jiski ID bheji thi
-                action='in',
-                result='no_match',
-                confidence=best_distance,
+                kiosk=kiosk, company=kiosk.company,
+                employee=emp or matched_employee,
+                action=action if action in ('in', 'out') else 'in',
+                result=result, confidence=best_sim,
                 ip_address=client_ip,
+                user_agent=request.META.get('HTTP_USER_AGENT', '')[:500],
             )
-            return JsonResponse({
-                'error': f'Security Alert: Face does not match (distance {best_distance:.2f})',
-            }, status=403)
+        except Exception as e:
+            logger.error(f'[kiosk] fail-log error: {e}')
 
-        # CRITICAL CHECK: Did the frontend send the correct employee ID?
-        if best_employee_id != employee.id:
-            logger.warning(f'[kiosk] SECURITY ALERT: Frontend sent ID {employee.id}, but actual face matches ID {best_employee_id}')
-            return JsonResponse({
-                'error': 'Security Alert: Face belongs to a different employee!',
-            }, status=403)
+    # (a) Not similar enough → stranger
+    if matched_employee is None or best_sim < FACE_SIM_MIN:
+        _log_fail('no_match')
+        return JsonResponse({'error': 'Face not recognized.'}, status=403)
 
-        # Agar yahan tak pahunche, matlab face 100% sahi hai aur sahi employee ka hai.
-        
-        # Update match metrics
+    # (b) Ambiguous: two different employees look almost equally close
+    if second_sim and (best_sim - second_sim) < FACE_SIM_MARGIN:
+        _log_fail('no_match')
+        logger.warning(f'[kiosk] Ambiguous match best={best_sim:.3f} second={second_sim:.3f}')
+        return JsonResponse({'error': 'Face match ambiguous. Look straight and try again.'}, status=403)
+
+    # (c) Browser claimed a different employee than the server matched
+    if str(employee_id) != str(matched_employee.id):
+        _log_fail('no_match')
+        logger.warning(f'[kiosk] SECURITY: client sent ID {employee_id}, server matched {matched_employee.id}')
+        return JsonResponse({'error': 'Face does not match the selected employee.'}, status=403)
+
+    employee = matched_employee
+    confidence = best_sim   # server-computed, ignore client value
+
+    # Update match metrics
+    try:
         credential = FaceCredential.objects.filter(employee=employee, is_active=True).first()
         if credential:
             credential.match_count = (credential.match_count or 0) + 1
             credential.last_matched_at = timezone.now()
             credential.save(update_fields=['match_count', 'last_matched_at'])
-
     except Exception as e:
-        logger.error(f'[kiosk-verify] verification failed: {e}')
-        return JsonResponse({'error': 'Face verification error'}, status=500)
+        logger.error(f'[kiosk] metrics update failed: {e}')
 
     # ── 13. Cooldown ──
     last_log = KioskAttendanceLog.objects.filter(
-        employee=employee,
-        company=kiosk.company,
-        result='match',
+        employee=employee, company=kiosk.company, result='match',
     ).order_by('-timestamp').first()
 
     if last_log:
@@ -9109,63 +9124,47 @@ def kiosk_clock_api(request):
         if seconds_ago < COOLDOWN_SECONDS:
             minutes_ago = max(1, int(seconds_ago // 60))
             return JsonResponse({
-                'success':     True,
-                'employee_id': employee.employee_id,
-                'full_name':   employee.full_name,
-                'action':      'cooldown',
-                'message':     f'Already processed {minutes_ago} min ago',
-                'time':        timezone.localtime().strftime('%I:%M %p'),
+                'success': True, 'employee_id': employee.employee_id,
+                'full_name': employee.full_name, 'action': 'cooldown',
+                'message': f'Already processed {minutes_ago} min ago',
+                'time': timezone.localtime().strftime('%I:%M %p'),
             }, status=200)
 
-    # ── 14. Validate action ──
-    if action not in ('in', 'out', 'auto'):
-        return JsonResponse({'error': 'action must be in, out, or auto'}, status=400)
-
-    today = timezone.localdate()
+    today     = timezone.localdate()
     yesterday = today - timedelta(days=1)
-    now   = timezone.now()
+    now       = timezone.now()
 
-    # ── 15. Auto-decide action ──
+    # ── 14. Auto-decide action ──
     if action == 'auto':
-        # Look for an OPEN attendance (in progress) — today or yesterday.
-        # Yesterday is needed for overnight shifts (started 22:00, still open).
         _open = Attendance.objects.filter(
             user=employee.user, company=kiosk.company,
             date__in=[today, yesterday],
-            check_in_time__isnull=False,
-            check_out_time__isnull=True,
+            check_in_time__isnull=False, check_out_time__isnull=True,
         ).order_by('-date').first()
 
         if _open:
             action = 'out'
         else:
-            # No open row. Check if today's row is already complete.
             _today_row = Attendance.objects.filter(
-                user=employee.user, company=kiosk.company,
-                date=today,
+                user=employee.user, company=kiosk.company, date=today,
             ).first()
-
             if _today_row and _today_row.check_out_time:
                 return JsonResponse({
-                    'success':     True,
-                    'employee_id': employee.employee_id,
-                    'full_name':   employee.full_name,
-                    'action':      'already_done',
-                    'message':     'Already clocked in and out today',
-                    'time':        timezone.localtime().strftime('%I:%M %p'),
+                    'success': True, 'employee_id': employee.employee_id,
+                    'full_name': employee.full_name, 'action': 'already_done',
+                    'message': 'Already clocked in and out today',
+                    'time': timezone.localtime().strftime('%I:%M %p'),
                 }, status=200)
-
             action = 'in'
 
-    # ── 16. Kiosk permissions ──
+    # ── 15. Kiosk permissions ──
     if action == 'in' and not kiosk.allow_clock_in:
         return JsonResponse({'error': 'Clock-in disabled on this kiosk'}, status=403)
     if action == 'out' and not kiosk.allow_clock_out:
         return JsonResponse({'error': 'Clock-out disabled on this kiosk'}, status=403)
 
-        # ── 17. Attendance row (detect weekend/holiday) ──
+    # ── 16. Weekend / holiday detection ──
     from .utils import is_weekend_for_shift
-    # from .models import Holiday
 
     _is_weekend = is_weekend_for_shift(today, employee.shift) if employee.shift else False
     _is_holiday = Holiday.objects.filter(company=kiosk.company, date=today).exists()
@@ -9177,135 +9176,118 @@ def kiosk_clock_api(request):
     else:
         _offday_status = None
 
-    # If offday work is not allowed, reject the clock-in
     if _offday_status:
         _policy = getattr(employee.shift, 'weekend_work_policy', 'overtime') or 'overtime'
         if _policy == 'none':
             logger.warning(f'[kiosk] Rejected {employee.employee_id} on {_offday_status} — policy=none')
-            return JsonResponse({
-                'error': 'Weekend/holiday work not allowed on this shift. Contact HR.',
-            }, status=403)
+            return JsonResponse({'error': 'Weekend/holiday work not allowed on this shift. Contact HR.'}, status=403)
 
-    # ── Overnight shift: reuse yesterday's open row (don't create a new one) ──
+    # ── 17. Attendance row (atomic: prevents double-tap race creating duplicates) ──
     _is_overnight = bool(employee.shift and getattr(employee.shift, 'is_overnight', False))
-    _open_yesterday = None
-    if _is_overnight:
-        _open_yesterday = Attendance.objects.filter(
-            user=employee.user, company=kiosk.company,
-            date=yesterday, check_out_time__isnull=True,
-        ).first()
 
-    if _open_yesterday:
-        att = _open_yesterday
-        created = False
-    else:
-        att, created = Attendance.objects.get_or_create(
-            user=employee.user, company=kiosk.company, date=today,
-            defaults={
-                'shift':  employee.shift,
-                'state':  '',
-                'status': _offday_status or 'Present',
-            }
-        )
+    with transaction.atomic():
+        _open_yesterday = None
+        if _is_overnight:
+            _open_yesterday = Attendance.objects.select_for_update().filter(
+                user=employee.user, company=kiosk.company,
+                date=yesterday, check_out_time__isnull=True,
+            ).first()
 
-    # ── 18. Clock IN ──
-    if action == 'in':
-        if att.check_in_time:
-            response_msg = f'Already clocked in at {timezone.localtime(att.check_in_time).strftime("%I:%M %p")}'
-            response_act = 'already_in'
+        if _open_yesterday:
+            att = _open_yesterday
         else:
-            att.check_in_time = now
-            att.state = 'checked_in'
-            # Bug B fix: don't let stale Absent/Missing Checkout status stick
-            if att.status in ('', 'Absent', 'Missing Checkout', None):
-                att.status = _offday_status or 'Present'
-            att.save(update_fields=['check_in_time', 'state', 'status'])
-    
-            # Bug A fix: trigger late-deduction sync for this month
-            try:
-                from .utils import sync_late_deductions
-                sync_late_deductions(employee, now.year, now.month)
-            except Exception as e:
-                logger.error(f'[kiosk] sync_late_deductions failed for {employee.employee_id}: {e}')
-    
-            response_msg = f'Clocked in at {timezone.localtime(now).strftime("%I:%M %p")}'
-            response_act = 'in'
+            att, _created = Attendance.objects.get_or_create(
+                user=employee.user, company=kiosk.company, date=today,
+                defaults={
+                    'shift': employee.shift, 'state': '',
+                    'status': _offday_status or 'Present',
+                }
+            )
+            att = Attendance.objects.select_for_update().get(pk=att.pk)
 
-    # ── 19. Clock OUT ──
-    else:
-        if not att.check_in_time:
-            response_msg = 'You have not clocked in yet'
-            response_act = 'not_in'
-        elif att.check_out_time:
-            response_msg = f'Already clocked out at {timezone.localtime(att.check_out_time).strftime("%I:%M %p")}'
-            response_act = 'already_out'
+        # ── 18. Clock IN ──
+        if action == 'in':
+            if att.check_in_time:
+                response_msg = f'Already clocked in at {timezone.localtime(att.check_in_time).strftime("%I:%M %p")}'
+                response_act = 'already_in'
+            else:
+                att.check_in_time = now
+                att.state = 'checked_in'
+                if att.status in ('', 'Absent', 'Missing Checkout', None):
+                    att.status = _offday_status or 'Present'
+                att.save(update_fields=['check_in_time', 'state', 'status'])
+
+                try:
+                    from .utils import sync_late_deductions
+                    sync_late_deductions(employee, now.year, now.month)
+                except Exception as e:
+                    logger.error(f'[kiosk] sync_late_deductions failed for {employee.employee_id}: {e}')
+
+                response_msg = f'Clocked in at {timezone.localtime(now).strftime("%I:%M %p")}'
+                response_act = 'in'
+
+        # ── 19. Clock OUT ──
         else:
-            elapsed = now - att.check_in_time
-            hours_since_in = elapsed.total_seconds() / 3600
+            if not att.check_in_time:
+                response_msg = 'You have not clocked in yet'
+                response_act = 'not_in'
+            elif att.check_out_time:
+                response_msg = f'Already clocked out at {timezone.localtime(att.check_out_time).strftime("%I:%M %p")}'
+                response_act = 'already_out'
+            else:
+                elapsed = now - att.check_in_time
+                hours_since_in = elapsed.total_seconds() / 3600
 
-            if hours_since_in < MIN_HOURS_BETWEEN_IN_OUT:
-                total_minutes = int(elapsed.total_seconds() // 60)
-                h = total_minutes // 60
-                m = total_minutes % 60
-                elapsed_str = f'{h}h {m}m' if h else f'{m} min'
+                if hours_since_in < MIN_HOURS_BETWEEN_IN_OUT:
+                    total_minutes = int(elapsed.total_seconds() // 60)
+                    h, m = divmod(total_minutes, 60)
+                    elapsed_str = f'{h}h {m}m' if h else f'{m} min'
 
-                req_h = int(MIN_HOURS_BETWEEN_IN_OUT)
-                req_m = int(round((MIN_HOURS_BETWEEN_IN_OUT - req_h) * 60))
-                req_str = f'{req_h}h {req_m}m' if (req_h and req_m) else (f'{req_h}h' if req_h else f'{req_m} min')
+                    req_h = int(MIN_HOURS_BETWEEN_IN_OUT)
+                    req_m = int(round((MIN_HOURS_BETWEEN_IN_OUT - req_h) * 60))
+                    req_str = (f'{req_h}h {req_m}m' if (req_h and req_m)
+                               else (f'{req_h}h' if req_h else f'{req_m} min'))
 
-                return JsonResponse({
-                    'success':     True,
-                    'employee_id': employee.employee_id,
-                    'full_name':   employee.full_name,
-                    'action':      'too_soon',
-                    'message':     f'Clocked in {elapsed_str} ago · Minimum {req_str} required',
-                    'time':        timezone.localtime().strftime('%I:%M %p'),
-                }, status=200)
+                    return JsonResponse({
+                        'success': True, 'employee_id': employee.employee_id,
+                        'full_name': employee.full_name, 'action': 'too_soon',
+                        'message': f'Clocked in {elapsed_str} ago · Minimum {req_str} required',
+                        'time': timezone.localtime().strftime('%I:%M %p'),
+                    }, status=200)
 
-            att.check_out_time = now
-            att.state = 'checked_out'
-            att.total_working_time = now - att.check_in_time
-            att.save(update_fields=['check_out_time', 'state', 'total_working_time'])
+                att.check_out_time = now
+                att.state = 'checked_out'
+                att.total_working_time = now - att.check_in_time
+                att.save(update_fields=['check_out_time', 'state', 'total_working_time'])
 
-            # ── Weekend/Holiday comp-off credit ──
-            if att.status in ('Weekend Work', 'Holiday Work'):
-                _policy = getattr(employee.shift, 'weekend_work_policy', 'overtime') or 'overtime'
-                if _policy == 'comp_off':
-                    try:
-                        from .models import CompOffCredit
-                        from datetime import timedelta as _td
-                        # Require at least half a shift
-                        _min_half = int((employee.shift.min_working_hours or 480) // 2)
-                        _worked_min = int((att.total_working_time.total_seconds() // 60) if att.total_working_time else 0)
-                        if _worked_min >= _min_half:
-                            # Idempotent: only one credit per attendance row
-                            if not CompOffCredit.objects.filter(attendance=att).exists():
+                # Weekend/Holiday comp-off credit
+                if att.status in ('Weekend Work', 'Holiday Work'):
+                    _policy = getattr(employee.shift, 'weekend_work_policy', 'overtime') or 'overtime'
+                    if _policy == 'comp_off':
+                        try:
+                            from .models import CompOffCredit
+                            _min_half = int((employee.shift.min_working_hours or 480) // 2)
+                            _worked_min = int(att.total_working_time.total_seconds() // 60) if att.total_working_time else 0
+                            if _worked_min >= _min_half and not CompOffCredit.objects.filter(attendance=att).exists():
                                 CompOffCredit.objects.create(
-                                    employee=employee,
-                                    company=kiosk.company,
-                                    attendance=att,
-                                    earned_on=att.date,
+                                    employee=employee, company=kiosk.company,
+                                    attendance=att, earned_on=att.date,
                                     days_credited=Decimal('1.0'),
-                                    expires_at=att.date + _td(days=90),
+                                    expires_at=att.date + timedelta(days=90),
                                     status='ACTIVE',
                                 )
                                 logger.info(f'[kiosk] CompOffCredited {employee.employee_id} for {att.date}')
-                    except Exception as e:
-                        logger.error(f'[kiosk] comp-off credit failed: {e}')
+                        except Exception as e:
+                            logger.error(f'[kiosk] comp-off credit failed: {e}')
 
-            response_msg = f'Clocked out at {timezone.localtime(now).strftime("%I:%M %p")}'
-            response_act = 'out'
+                response_msg = f'Clocked out at {timezone.localtime(now).strftime("%I:%M %p")}'
+                response_act = 'out'
 
-    # ── 20. Audit log ──
+    # ── 20. Audit log (server-computed confidence) ──
     KioskAttendanceLog.objects.create(
-        kiosk=kiosk,
-        company=kiosk.company,
-        employee=employee,
-        action=action,
-        result='match',
-        confidence=confidence,
-        attendance=att,
-        ip_address=client_ip,
+        kiosk=kiosk, company=kiosk.company, employee=employee,
+        action=action, result='match', confidence=confidence,
+        attendance=att, ip_address=client_ip,
         user_agent=request.META.get('HTTP_USER_AGENT', '')[:500],
     )
 

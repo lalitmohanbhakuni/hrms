@@ -1,8 +1,9 @@
 /* ═══════════════════════════════════════════════════════════════
-   kiosk.js v4 — Powered by @vladmandic/human (Fast & Accurate)
+   kiosk.js v6 — @vladmandic/human (hardened matching + averaged embedding)
+   Works with kiosk_clock_api_fixed.py (server re-verifies identity)
    ═══════════════════════════════════════════════════════════════ */
 
-(function() {
+(function () {
     'use strict';
 
     const data = JSON.parse(document.getElementById('kData').textContent);
@@ -18,94 +19,111 @@
         } catch (e) { return 'unknown'; }
     }
 
-    // Screens
+    // ── Screens ──
     const idleScreen   = document.getElementById('kIdleScreen');
     const cameraScreen = document.getElementById('kCameraScreen');
     const panel        = document.getElementById('kPanel');
 
-    // Buttons
+    // ── Buttons ──
     const btnIn     = document.getElementById('kBtnIn');
     const btnOut    = document.getElementById('kBtnOut');
     const cancelBtn = document.getElementById('kCancelBtn');
 
-    // Camera
+    // ── Camera ──
     const video    = document.getElementById('kVideo');
-    const canvas   = document.getElementById('kCanvas');
     const target   = document.getElementById('kTarget');
     const statusEl = document.getElementById('kStatus');
 
-    // Liveness
-    const livenessOverlay  = document.getElementById('kLiveness');
-    const livenessProgress = document.getElementById('kLivenessProgress');
-
-    // Panel
+    // ── Panel ──
     const panelIcon = document.getElementById('kPanelIcon');
     const panelName = document.getElementById('kPanelName');
     const panelMsg  = document.getElementById('kPanelMsg');
     const panelTime = document.getElementById('kPanelTime');
 
-    // Status
+    // ── Status ──
     const countEl       = document.getElementById('kCount');
     const clockStatusEl = document.getElementById('kClockStatus');
     const clockEl       = document.getElementById('kClock');
 
+    // ═══════════════════════════════════════════════════════
+    // TUNING — calibrate SIM_MIN with real data (see console logs)
+    // Must be >= the server's KIOSK_FACE_SIM_MIN to be useful.
+    // ═══════════════════════════════════════════════════════
+    const MATCH_INTERVAL_MS = 250;
+    const HITS_NEEDED       = 4;      // consecutive good frames for the SAME employee
+    const SIM_MIN           = 0.80;   // best employee must reach this (Human similarity scale)
+    const SIM_MARGIN        = 0.06;   // best must beat 2nd-best EMPLOYEE by this
+    const REAL_MIN          = 0.80;   // anti-spoof score
+    const LIVE_MIN          = 0.60;   // liveness score
+    const BOX_SCORE_MIN     = 0.90;   // detector confidence
+    const MIN_FACE_WIDTH    = 120;    // px — must be close to camera
+    const MAX_ANGLE         = 0.35;   // rad — yaw / pitch limit
+    const MAX_CAMERA_TIME_MS = 45000;
+
     // ── State ──
     let human = null;
-    window.human = null; // <-- Ye line add karein
+    window.human = null;
     let employees = [];
-    let descriptorVectors = []; // Flat array of Float32Array
-    let descriptorMeta = [];    // Parallel array for ID and Name 
+    let descriptorVectors = [];   // Float32Array[]  (flat)
+    let descriptorMeta = [];      // parallel: { id, name }
     let modelsLoaded = false;
     let currentStream = null;
     let detectionInterval = null;
+    let resetTimer = null;
     let activeAction = null;
     let actionInProgress = false;
-    let livenessPassed = false;
-    let lastMatch = { id: null, count: 0, timestamp: 0 };
     let cameraStartTime = 0;
-    let isDetecting = false; 
+    let isDetecting = false;
+    let lastMatch = { id: null, count: 0, sims: [], embs: [] };
 
-    const MATCH_INTERVAL_MS   = 250;    
-    const MIN_CONSECUTIVE_HITS = 3;     
-    const LIVENESS_TIMEOUT_MS = 20000;
-    const MAX_CAMERA_TIME_MS  = 45000;
+    function resetMatch() { lastMatch = { id: null, count: 0, sims: [], embs: [] }; }
 
     // ── Live clock ──
     setInterval(() => {
-        const now = new Date();
-        clockEl.textContent = now.toLocaleTimeString('en-IN', { hour12: false });
+        clockEl.textContent = new Date().toLocaleTimeString('en-IN', { hour12: false });
     }, 1000);
 
     function setStatus(msg) { statusEl.innerHTML = msg; }
 
     // ═══════════════════════════════════════════════════════
-    // SOUND FEEDBACK
+    // SOUND (single shared AudioContext — old code leaked one per beep)
     // ═══════════════════════════════════════════════════════
+    let audioCtx = null;
     function beep(freq, duration) {
         try {
-            const ctx = new (window.AudioContext || window.webkitAudioContext)();
-            const osc = ctx.createOscillator();
-            const gain = ctx.createGain();
+            if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+            const osc = audioCtx.createOscillator();
+            const gain = audioCtx.createGain();
             osc.connect(gain);
-            gain.connect(ctx.destination);
+            gain.connect(audioCtx.destination);
             osc.frequency.value = freq;
             osc.type = 'sine';
-            gain.gain.setValueAtTime(0.15, ctx.currentTime);
-            gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + duration);
+            gain.gain.setValueAtTime(0.15, audioCtx.currentTime);
+            gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + duration);
             osc.start();
-            osc.stop(ctx.currentTime + duration);
+            osc.stop(audioCtx.currentTime + duration);
         } catch (e) { }
     }
     function beepSuccess() { beep(800, 0.15); setTimeout(() => beep(1200, 0.25), 150); }
-    function beepError() { beep(300, 0.4); }
+    function beepError()   { beep(300, 0.4); }
 
     // ═══════════════════════════════════════════════════════
     // SCREEN SWITCHING
     // ═══════════════════════════════════════════════════════
-    function showIdle() { idleScreen.classList.add('active'); cameraScreen.classList.remove('active'); panel.classList.remove('active'); }
-    function showCamera() { idleScreen.classList.remove('active'); panel.classList.remove('active'); cameraScreen.classList.add('active'); }
+    function showIdle() {
+        idleScreen.classList.add('active');
+        cameraScreen.classList.remove('active');
+        panel.classList.remove('active');
+    }
+    function showCamera() {
+        idleScreen.classList.remove('active');
+        panel.classList.remove('active');
+        cameraScreen.classList.add('active');
+    }
     function showPanel(state, icon, name, msg, time) {
-        idleScreen.classList.remove('active'); cameraScreen.classList.remove('active');
+        idleScreen.classList.remove('active');
+        cameraScreen.classList.remove('active');
         panel.className = 'k-panel state-' + state + ' active';
         panelIcon.innerHTML = '<i class="las ' + icon + '"></i>';
         panelName.textContent = name || '';
@@ -115,7 +133,7 @@
     }
 
     // ═══════════════════════════════════════════════════════
-    // LOAD MODELS & EMPLOYEES (HUMAN VERSION)
+    // LOAD MODELS & EMPLOYEES
     // ═══════════════════════════════════════════════════════
     async function loadModels() {
         const config = {
@@ -123,21 +141,21 @@
             modelBasePath: '/static/vendor/human/models',
             face: {
                 enabled: true,
-                // minConfidence 0.3 kiya taaki photo/video bhi detect ho sake
-                detector: { rotation: true, maxDetected: 1, minConfidence: 0.80 }, 
-                mesh: { enabled: true },         
-                description: { enabled: true },  
-                antispoof: { enabled: true },    // <-- FAKE DETECT karne ke liye TRUE
+                detector: { rotation: true, maxDetected: 2, minConfidence: 0.80 }, // 2 so we can detect "multiple faces"
+                mesh: { enabled: true },
+                description: { enabled: true },
+                antispoof: { enabled: true },
+                liveness: { enabled: true },
                 emotion: { enabled: false },
                 iris: { enabled: false },
-                liveness: { enabled: true }      // <-- BLINK detect karne ke liye TRUE
             },
             body: { enabled: false },
-            hand: { enabled: false }
+            hand: { enabled: false },
+            gesture: { enabled: false },
         };
 
         human = new Human.Human(config);
-        window.human = human; // <-- Ye line add karein
+        window.human = human;
 
         try {
             console.log('[kiosk] Loading Human models...');
@@ -165,9 +183,11 @@
             descriptorMeta = [];
             employees.forEach(emp => {
                 const meta = { id: emp.employee_id, name: emp.full_name };
-                emp.vectors.forEach(vec => {
-                    descriptorVectors.push(new Float32Array(vec));
-                    descriptorMeta.push(meta); // Same index par meta save hoga
+                (emp.vectors || []).forEach(vec => {
+                    if (Array.isArray(vec) && vec.length === 1024) {
+                        descriptorVectors.push(new Float32Array(vec));
+                        descriptorMeta.push(meta);
+                    }
                 });
             });
 
@@ -179,13 +199,28 @@
     }
 
     // ═══════════════════════════════════════════════════════
+    // MATCHING — best score PER EMPLOYEE, then compare top-2 different employees
+    // ═══════════════════════════════════════════════════════
+    function matchEmployee(embedding) {
+        const best = new Map(); // id -> { sim, meta }
+        for (let i = 0; i < descriptorVectors.length; i++) {
+            const sim = human.match.similarity(embedding, descriptorVectors[i]);
+            const meta = descriptorMeta[i];
+            const cur = best.get(meta.id);
+            if (!cur || sim > cur.sim) best.set(meta.id, { sim, meta });
+        }
+        const ranked = [...best.values()].sort((a, b) => b.sim - a.sim);
+        return { first: ranked[0], second: ranked[1] };
+    }
+
+    // ═══════════════════════════════════════════════════════
     // CAMERA
     // ═══════════════════════════════════════════════════════
     async function startCamera() {
         try {
             if (currentStream) currentStream.getTracks().forEach(t => t.stop());
             currentStream = await navigator.mediaDevices.getUserMedia({
-                video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' }
+                video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: 'user' }
             });
             video.srcObject = currentStream;
             return true;
@@ -201,20 +236,30 @@
     }
 
     // ═══════════════════════════════════════════════════════
-    // DETECTION LOOP (HUMAN VERSION)
+    // DETECTION LOOP
     // ═══════════════════════════════════════════════════════
+    function drawLabel(ctx, box, text, color) {
+        ctx.font = 'bold 24px Arial';
+        ctx.fillStyle = color;
+        ctx.save();
+        ctx.translate(box[0] + box[2], box[1] - 10);
+        ctx.scale(-1, 1);               // video is mirrored via CSS
+        ctx.textAlign = 'right';
+        ctx.fillText(text, 0, 0);
+        ctx.restore();
+    }
+
     function startDetection() {
         const overlayCanvas = document.getElementById('kFaceOverlay');
         const ctx = overlayCanvas.getContext('2d');
-        let blinkCounter = 0;
 
         detectionInterval = setInterval(async () => {
-            if (isDetecting || !modelsLoaded || !video.videoWidth) return;
-            if (actionInProgress) return;
+            if (isDetecting || !modelsLoaded || !video.videoWidth || actionInProgress) return;
 
             if (Date.now() - cameraStartTime > MAX_CAMERA_TIME_MS) {
                 setStatus('⏰ Timeout — please try again');
-                cancelAction(); return;
+                cancelAction();
+                return;
             }
 
             isDetecting = true;
@@ -224,154 +269,148 @@
                 ctx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
 
                 const result = await human.detect(video);
+                const faces = result.face || [];
 
-                // CHECK 1: Face mila ya nahi
-                if (!result.face || result.face.length === 0) {
+                // 1. No face
+                if (faces.length === 0) {
                     target.classList.remove('detected');
+                    resetMatch();
                     setStatus('👤 Please look at the camera');
                     return;
                 }
 
-                // CHECK 2: Ek se zyada face toh nahi hain?
-                if (result.face.length > 1) {
+                // 2. Multiple faces
+                if (faces.length > 1) {
+                    resetMatch();
                     setStatus('⚠️ Multiple faces detected. Only 1 person allowed.');
                     return;
                 }
 
-                const face = result.face[0];
-                const box = face.box; // [x, y, width, height]
+                const face = faces[0];
+                const box = face.box; // [x, y, w, h]
                 target.classList.add('detected');
 
-                // ── CHECK 3: FACE SIZE (Door se check-in na ho) ──
-                if (box[2] < 120) {
-                    setStatus('🚶 Please come closer to the camera.');
+                // 3. Distance from camera
+                if (box[2] < MIN_FACE_WIDTH) {
+                    resetMatch();
+                    setStatus('🚶 Please come closer to the camera');
                     return;
                 }
 
-                // ── CHECK 4: OCCLUSION DETECTION (Hand/Mask check) ──
-                // Normal face ki height width se zyada hoti hai (H > W).
-                // Agar koi aadha chehra chhupayega, toh box chaudi (W > H) ho jayegi.
-                if (box[2] > box[3]) {
-                    setStatus('🚫 Face covered. Please show your full face.');
-                    return; 
-                }
-
-                // Human mesh check (Agar chehre ke points missing hain matlab kuch chhipa hai)
+                // 4. Mesh must exist (face fully visible)
                 if (!face.mesh || face.mesh.length === 0) {
+                    resetMatch();
                     setStatus('🚫 Face partially covered. Please remove hands/masks.');
                     return;
                 }
 
-                // Canvas Box Draw
-                const isFake = (face.real === false); 
-                const boxColor = isFake ? '#ef4444' : '#10b981';
-                ctx.strokeStyle = boxColor; 
+                // 5. Anti-spoof (photo / screen). NOTE: these are SCORES, not booleans.
+                const realScore = typeof face.real === 'number' ? face.real : 0;
+                const liveScore = typeof face.live === 'number' ? face.live : 0;
+                const isFake = realScore < REAL_MIN;
+
+                ctx.strokeStyle = isFake ? '#ef4444' : '#10b981';
                 ctx.lineWidth = 4;
                 ctx.strokeRect(box[0], box[1], box[2], box[3]);
 
-                // Text Draw
-                ctx.font = 'bold 24px Arial';
-                ctx.fillStyle = boxColor;
-                let displayName = isFake ? 'FAKE DETECTED 🚫' : 'Verifying...';
-                ctx.save();
-                ctx.translate(box[0] + box[2], box[1] - 10);
-                ctx.scale(-1, 1); 
-                ctx.textAlign = 'right'; 
-                ctx.fillText(displayName, 0, 0);
-                ctx.restore();
-
-                // CHECK 5: Fake (Photo/Video) Check
                 if (isFake) {
-                    setStatus('🚫 Fake Face Detected');
-                    return; 
+                    drawLabel(ctx, box, 'FAKE DETECTED', '#ef4444');
+                    resetMatch();
+                    setStatus('🚫 Fake face detected');
+                    return;
                 }
-
-                // CHECK 6: Center / Head Tracking
-                const videoCenterX = video.videoWidth / 2;
-                const videoCenterY = video.videoHeight / 2;
-                const faceCenterX = box[0] + (box[2] / 2); 
-                const faceCenterY = box[1] + (box[3] / 2);
-                
-                const toleranceX = 80;
-                const toleranceY = 100;
-
-                if (faceCenterX < videoCenterX - toleranceX) { setStatus('⬅️ Move slightly RIGHT'); return; }
-                if (faceCenterX > videoCenterX + toleranceX) { setStatus('➡️ Move slightly LEFT'); return; }
-                if (faceCenterY < videoCenterY - toleranceY) { setStatus('⬇️ Move slightly DOWN'); return; }
-                if (faceCenterY > videoCenterY + toleranceY) { setStatus('⬆️ Move slightly UP'); return; }
-
-                // CHECK 7: Blink / Liveness
-                if (face.live !== undefined && face.live < 0.4) { 
-                    setStatus('👁 Please BLINK to verify');
+                if (liveScore < LIVE_MIN) {
+                    drawLabel(ctx, box, 'Checking...', '#f59e0b');
+                    resetMatch();
+                    setStatus('👁 Look at the camera and hold still');
                     return;
                 }
 
-                // ── CHECK 8: SMART MATCHING (Top-2 Confusion Check) ──
-                // ── CHECK 7: STRICT MATCHING (Bug Report Fix) ──
-                setStatus('👤 Hold still...');
-                
-                // 1. Quality Checks
-                if (face.boxScore < 0.85) {
+                // 6. Detector confidence
+                if (face.boxScore < BOX_SCORE_MIN) {
+                    resetMatch();
                     setStatus('👤 Poor lighting. Please look straight.');
                     return;
                 }
-                if (face.real !== undefined && face.real < 0.70) {
-                    setStatus('🚫 Fake Face Detected.');
+
+                // 7. Head pose
+                const ang = face.rotation && face.rotation.angle;
+                if (ang && (Math.abs(ang.yaw || 0) > MAX_ANGLE || Math.abs(ang.pitch || 0) > MAX_ANGLE)) {
+                    resetMatch();
+                    setStatus('👤 Please look straight at the camera');
                     return;
                 }
 
-                // 2. Flat Vector Array me match karo
-                const match = human.match.find(face.embedding, descriptorVectors);
+                // 8. Centering
+                const dx = (box[0] + box[2] / 2) - video.videoWidth / 2;
+                const dy = (box[1] + box[3] / 2) - video.videoHeight / 2;
+                if (dx < -80)  { resetMatch(); setStatus('⬅️ Move slightly RIGHT'); return; }
+                if (dx >  80)  { resetMatch(); setStatus('➡️ Move slightly LEFT');  return; }
+                if (dy < -100) { resetMatch(); setStatus('⬇️ Move slightly DOWN');  return; }
+                if (dy >  100) { resetMatch(); setStatus('⬆️ Move slightly UP');    return; }
 
-                // 3. Strict Threshold (0.78)
-                if (!match || match.similarity < 0.78) {
+                // 9. Embedding must exist
+                if (!face.embedding || face.embedding.length !== 1024) {
+                    resetMatch();
+                    setStatus('👤 Hold still...');
+                    return;
+                }
+                if (!descriptorVectors.length) {
+                    setStatus('⚠️ No employees loaded');
+                    return;
+                }
+
+                // 10. Match (per employee + runner-up check)
+                setStatus('👤 Hold still...');
+                const { first, second } = matchEmployee(face.embedding);
+
+                if (!first || first.sim < SIM_MIN) {
+                    console.log('[Security] Rejected. best =', first ? first.sim.toFixed(3) : 'none');
+                    drawLabel(ctx, box, 'Not recognized', '#f59e0b');
+                    resetMatch();
                     setStatus('👤 Face not recognized. Move closer.');
-                    if (match) console.log(`[Security] Rejected. Similarity: ${match.similarity.toFixed(3)}`);
-                    lastMatch = { id: null, count: 0, timestamp: 0 };
                     return;
                 }
-
-                // 4. Meta Data se employee nikalo
-                const info = descriptorMeta[match.index];
-
-                // Condition 1: STRICT THRESHOLD 0.82 (82% se kam matlab reject)
-                if (!bestMatch || bestMatch.similarity < 0.82) {
-                    setStatus('👤 Face not recognized. Move closer.');
-                    if (bestMatch) console.log(`[Security] Rejected. Low Similarity: ${bestMatch.similarity.toFixed(3)}`);
-                    lastMatch = { id: null, count: 0, timestamp: 0 };
-                    return;
-                }
-
-                // Condition 2: CONFUSION CHECK (Agar top 2 matches 5% ke andar hain)
-                if (secondBestMatch && (bestMatch.similarity - secondBestMatch.similarity) < 0.05) {
+                if (second && (first.sim - second.sim) < SIM_MARGIN) {
+                    console.log(`[Security] Ambiguous. best=${first.sim.toFixed(3)} second=${second.sim.toFixed(3)}`);
+                    resetMatch();
                     setStatus('⚠️ Face confused. Look straight.');
-                    console.log(`[Security] Confusion! Best: ${bestMatch.similarity.toFixed(3)}, Second: ${secondBestMatch.similarity.toFixed(3)}`);
-                    lastMatch = { id: null, count: 0, timestamp: 0 };
                     return;
                 }
 
-                // Agar sab pass ho gaya
-                // const info = JSON.parse(labeledDescriptors[bestMatch.index].label);
-                
-                ctx.clearRect(box[0], box[1] - 40, box[2], 40);
-                ctx.save();
-                ctx.translate(box[0] + box[2], box[1] - 10);
-                ctx.scale(-1, 1);
-                ctx.textAlign = 'right';
-                ctx.fillStyle = '#10b981';
-                ctx.fillText(info.name, 0, 0);
-                ctx.restore();
+                const info = first.meta;
+                drawLabel(ctx, box, info.name, '#10b981');
 
+                // 11. Consecutive hits for the SAME employee (collect embeddings)
                 if (lastMatch.id === info.id) {
                     lastMatch.count += 1;
+                    lastMatch.sims.push(first.sim);
+                    lastMatch.embs.push(Array.from(face.embedding));
                 } else {
-                    lastMatch = { id: info.id, count: 1, timestamp: Date.now() };
+                    lastMatch = { id: info.id, count: 1, sims: [first.sim], embs: [Array.from(face.embedding)] };
                 }
 
-                // 3 baar lagatar match hone ke baad hi server ko bhejo
-                if (lastMatch.count >= MIN_CONSECUTIVE_HITS) {
-                    target.classList.add('matched');
-                    await sendAttendance(info, match.similarity, face.embedding);
+                if (lastMatch.count >= HITS_NEEDED) {
+                    // Average all collected frames -> more stable embedding
+                    const n = lastMatch.embs.length;
+                    const avgEmb = new Float32Array(1024);
+                    for (const e of lastMatch.embs) {
+                        for (let i = 0; i < 1024; i++) avgEmb[i] += e[i] / n;
+                    }
+
+                    // Re-match using the averaged embedding
+                    const m = matchEmployee(avgEmb);
+                    const ok = m.first && m.first.meta.id === info.id &&
+                               m.first.sim >= SIM_MIN &&
+                               (!m.second || (m.first.sim - m.second.sim) >= SIM_MARGIN);
+
+                    if (ok) {
+                        target.classList.add('matched');
+                        await sendAttendance(info, m.first.sim, avgEmb);
+                    } else {
+                        console.log('[Security] Averaged match failed. best =', m.first ? m.first.sim.toFixed(3) : 'none');
+                        resetMatch();
+                    }
                 }
             } catch (e) {
                 console.error('[kiosk] Detection error:', e);
@@ -381,11 +420,6 @@
         }, MATCH_INTERVAL_MS);
     }
 
-
-    
-
-
-
     function stopDetection() {
         if (detectionInterval) { clearInterval(detectionInterval); detectionInterval = null; }
     }
@@ -393,7 +427,7 @@
     // ═══════════════════════════════════════════════════════
     // API CALL
     // ═══════════════════════════════════════════════════════
-    async function sendAttendance(info, distance, embedding) {
+    async function sendAttendance(info, similarity, embedding) {
         if (actionInProgress) return;
         actionInProgress = true;
         stopDetection();
@@ -407,8 +441,8 @@
                     token: data.token,
                     employee_id: info.id,
                     action: activeAction,
-                    confidence: distance,
-                    descriptor: Array.from(embedding), // Human 1024D array
+                    confidence: similarity,                 // server ignores this and computes its own
+                    descriptor: Array.from(embedding),
                     liveness_verified: true,
                     fingerprint: getFingerprint(),
                 }),
@@ -418,39 +452,48 @@
 
             if (!res.ok) {
                 beepError();
-                showResult('danger', 'la-exclamation-triangle', info.name, json.error || 'Failed', '');
-                scheduleReset(8000); return;
+                // Don't show the matched name when the server rejected the scan
+                showResult('danger', 'la-exclamation-triangle', '', json.error || 'Failed', '');
+                scheduleReset(5000);
+                return;
             }
 
             let state = 'info', icon = 'la-check-circle';
             switch (json.action) {
-                case 'in':           state='success'; icon='la-check-circle'; beepSuccess(); break;
-                case 'out':          state='success'; icon='la-hand-peace';   beepSuccess(); break;
-                case 'already_in':   state='info';    icon='la-info-circle';  beep(500,0.2); break;
-                case 'already_out':  state='info';    icon='la-info-circle';  beep(500,0.2); break;
-                case 'already_done': state='info';    icon='la-check-circle'; beep(500,0.2); break;
-                case 'cooldown':     state='info';    icon='la-clock';        beep(500,0.2); break;
-                case 'too_soon':     state='warning'; icon='la-hourglass-half'; beepError(); break;
-                case 'not_in':       state='warning'; icon='la-exclamation-circle'; beepError(); break;
-                default:             state='info';
+                case 'in':           state = 'success'; icon = 'la-check-circle';       beepSuccess(); break;
+                case 'out':          state = 'success'; icon = 'la-hand-peace';         beepSuccess(); break;
+                case 'already_in':   state = 'info';    icon = 'la-info-circle';        beep(500, 0.2); break;
+                case 'already_out':  state = 'info';    icon = 'la-info-circle';        beep(500, 0.2); break;
+                case 'already_done': state = 'info';    icon = 'la-check-circle';       beep(500, 0.2); break;
+                case 'cooldown':     state = 'info';    icon = 'la-clock';              beep(500, 0.2); break;
+                case 'too_soon':     state = 'warning'; icon = 'la-hourglass-half';     beepError(); break;
+                case 'not_in':       state = 'warning'; icon = 'la-exclamation-circle'; beepError(); break;
+                default:             state = 'info';
             }
 
             showResult(state, icon, json.full_name, json.message, json.time);
-            scheduleReset(25000);   
+            scheduleReset(25000);
 
         } catch (e) {
             console.error('[kiosk] API error:', e);
             beepError();
-            showResult('danger', 'la-exclamation-triangle', info.name, 'Server error', '');
+            showResult('danger', 'la-exclamation-triangle', '', 'Server error', '');
             scheduleReset(10000);
         }
     }
 
     function showResult(state, icon, name, msg, time) { stopCamera(); showPanel(state, icon, name, msg, time); }
+
+    function clearResetTimer() { if (resetTimer) { clearTimeout(resetTimer); resetTimer = null; } }
+
     function scheduleReset(ms) {
-        setTimeout(() => {
-            actionInProgress = false; activeAction = null;
-            lastMatch = { id: null, count: 0, timestamp: 0 };
+        clearResetTimer();
+        resetTimer = setTimeout(() => {
+            resetTimer = null;
+            actionInProgress = false;
+            activeAction = null;
+            resetMatch();
+            target.classList.remove('detected', 'matched');
             showIdle();
         }, ms);
     }
@@ -460,45 +503,56 @@
     // ═══════════════════════════════════════════════════════
     async function startAction(action) {
         if (actionInProgress) return;
-        if (!modelsLoaded || !labeledDescriptors.length) { alert('Kiosk not ready. Please wait.'); return; }
+        if (!modelsLoaded || !descriptorVectors.length) { alert('Kiosk not ready. Please wait.'); return; }
 
-        activeAction = action; actionInProgress = false; cameraStartTime = Date.now();
+        clearResetTimer();
+        resetMatch();
+        target.classList.remove('detected', 'matched');
+
+        activeAction = action;
+        actionInProgress = false;
+        cameraStartTime = Date.now();
         showCamera();
         setStatus('<i class="las la-spinner la-spin"></i> Starting camera...');
         beep(600, 0.1);
 
         const ok = await startCamera();
         if (!ok) {
-            beepError(); showResult('danger', 'la-exclamation-triangle', '', 'Camera access denied', '');
-            scheduleReset(5000); return;
+            beepError();
+            showResult('danger', 'la-exclamation-triangle', '', 'Camera access denied', '');
+            scheduleReset(5000);
+            return;
         }
 
-        setStatus('👁 Please blink to verify');
+        setStatus('👤 Look at the camera');
         startDetection();
     }
 
     function cancelAction() {
-        stopDetection(); stopCamera(); actionInProgress = false; activeAction = null;
-        lastMatch = { id: null, count: 0, timestamp: 0 };
-        beep(400, 0.1); showIdle();
-    }
-
-    function resetLiveness() {
-        livenessPassed = false;
-        lastMatch = { id: null, count: 0, timestamp: 0 };
+        stopDetection();
+        stopCamera();
+        clearResetTimer();
+        actionInProgress = false;
+        activeAction = null;
+        resetMatch();
         target.classList.remove('detected', 'matched');
+        beep(400, 0.1);
+        showIdle();
     }
 
-
-    // EVENTS
-    btnIn.addEventListener('click', () => startAction('in'));
+    // ── EVENTS ──
+    btnIn.addEventListener('click',  () => startAction('in'));
     btnOut.addEventListener('click', () => startAction('out'));
     cancelBtn.addEventListener('click', cancelAction);
     document.getElementById('kOkBtn').addEventListener('click', () => {
-        actionInProgress = false; activeAction = null; showIdle();
+        clearResetTimer();
+        actionInProgress = false;
+        activeAction = null;
+        resetMatch();
+        showIdle();
     });
 
-    // INIT
+    // ── INIT ──
     (async function init() {
         console.log('[kiosk] Init');
         clockStatusEl.textContent = 'Loading...';
