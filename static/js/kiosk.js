@@ -53,9 +53,9 @@
     const HITS_NEEDED       = 4;      // consecutive good frames for the SAME employee
     const SIM_MIN           = 0.80;   // best employee must reach this (Human similarity scale)
     const SIM_MARGIN        = 0.06;   // best must beat 2nd-best EMPLOYEE by this
-    const REAL_MIN          = 0.80;   // anti-spoof score
-    const LIVE_MIN          = 0.60;   // liveness score
-    const BOX_SCORE_MIN     = 0.90;   // detector confidence
+    const REAL_MIN          = 0.30;   // anti-spoof score
+    const LIVE_MIN          = 0.50;   // liveness score
+    const BOX_SCORE_MIN     = 0.80;   // detector confidence
     const MIN_FACE_WIDTH    = 120;    // px — must be close to camera
     const MAX_ANGLE         = 0.35;   // rad — yaw / pitch limit
     const MAX_CAMERA_TIME_MS = 45000;
