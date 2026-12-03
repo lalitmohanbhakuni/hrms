@@ -8915,7 +8915,6 @@ def kiosk_clock_api(request):
     from datetime import timedelta
     import json
     import time
-    import hashlib
     import struct
     import logging
     import numpy as np          # pip install numpy
@@ -9016,17 +9015,6 @@ def kiosk_clock_api(request):
     if request.session.get('kiosk_session_token') != token:
         return JsonResponse({'error': 'Kiosk session required. Please reload.'}, status=403)
 
-    # ── 6b. Replay protection ──
-    # A live camera never produces the exact same 1024 numbers twice. If the same
-    # descriptor arrives again within 10 minutes it was captured and re-sent.
-    # (Needs a cache shared by all workers, e.g. Redis/Memcached/DB; with per-process
-    #  LocMemCache it only protects within one worker.)
-    _arr = np.round(np.array(live_descriptor, dtype=np.float32), 3)
-    _replay_key = f'kiosk_replay_{kiosk.id}_' + hashlib.sha256(_arr.tobytes()).hexdigest()
-    if not cache.add(_replay_key, 1, 600):
-        logger.warning(f'[kiosk] Replay rejected for {kiosk.name}')
-        return JsonResponse({'error': 'Duplicate scan rejected. Please scan again.'}, status=403)
-
     client_fp = (data.get('fingerprint') or '').strip()
     if kiosk.device_fingerprint and client_fp and client_fp != kiosk.device_fingerprint:
         logger.warning(f'[kiosk] Fingerprint mismatch for {kiosk.name} (allowed anyway)')
@@ -9075,13 +9063,8 @@ def kiosk_clock_api(request):
         return JsonResponse({'error': 'No faces registered in this company'}, status=404)
 
     # Log every score so you can calibrate thresholds from real data
-    # (warning level so it shows in journalctl; set KIOSK_DEBUG_SCORES=False in settings after calibration)
-    _score_msg = (f'[kiosk-verify] best={best_sim:.3f} second={second_sim:.3f} '
-                  f'best_emp={best_emp_id} claimed={employee_id}')
-    if getattr(settings, 'KIOSK_DEBUG_SCORES', True):
-        logger.warning(_score_msg)
-    else:
-        logger.info(_score_msg)
+    logger.info(f'[kiosk-verify] best={best_sim:.3f} second={second_sim:.3f} '
+                f'best_emp={best_emp_id} claimed={employee_id}')
 
     # The employee we trust is the one the SERVER matched, not what the browser sent
     matched_employee = EmployeeProfile.objects.filter(
