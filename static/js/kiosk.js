@@ -406,7 +406,7 @@
 
                     if (ok) {
                         target.classList.add('matched');
-                        console.log('[kiosk] client sim =', m.first.sim.toFixed(3), 'id =', info.id);
+                        console.log('[kiosk Data] client sim =', m.first.sim.toFixed(3), 'id =', info.id);
                         await sendAttendance(info, m.first.sim, avgEmb);
                     } else {
                         console.log('[Security] Averaged match failed. best =', m.first ? m.first.sim.toFixed(3) : 'none');
