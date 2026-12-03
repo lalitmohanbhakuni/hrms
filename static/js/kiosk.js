@@ -252,6 +252,8 @@
     function startDetection() {
         const DEBUG      = true;  // shows scores on screen + (throttled) console
         const MAX_MISSES = 2;     // soft-gate failures tolerated before the hit counter resets
+        const MAX_FACE_RATIO = 0.5;  // face wider than 50% of the frame = too close (set 1 to disable)
+        const NEAR_MISS  = 0.05;  // same person scoring just under SIM_MIN = soft miss, not a reset
 
         const overlayCanvas = document.getElementById('kFaceOverlay');
         const ctx = overlayCanvas.getContext('2d');
@@ -350,6 +352,11 @@
                     soft('🚶 Please come closer to the camera', base);
                     return;
                 }
+                // 3b. Too close (very close faces gave low anti-spoof scores in testing)
+                if (box[2] > video.videoWidth * MAX_FACE_RATIO) {
+                    soft('↔️ Please move back a little', base);
+                    return;
+                }
 
                 // 4. Mesh must exist (soft)
                 if (!face.mesh || face.mesh.length === 0) {
@@ -419,8 +426,15 @@
                 if (!first || first.sim < SIM_MIN) {
                     dlog('[Security] Rejected. best =', first ? first.sim.toFixed(3) : 'none');
                     drawLabel(ctx, box, 'Not recognized', '#f59e0b');
-                    resetMatch();
-                    say('👤 Face not recognized. (need best ≥ ' + SIM_MIN + ')', mdbg);
+                    // Same person already being tracked and only slightly under the threshold:
+                    // skip this frame (it is NOT added to the average) instead of wiping progress.
+                    // The final decision still needs the averaged embedding >= SIM_MIN.
+                    if (first && lastMatch.id === first.meta.id && first.sim >= SIM_MIN - NEAR_MISS) {
+                        soft('👤 Hold still...', mdbg);
+                    } else {
+                        resetMatch();
+                        say('👤 Face not recognized. (need best ≥ ' + SIM_MIN + ')', mdbg);
+                    }
                     return;
                 }
                 if (second && (first.sim - second.sim) < SIM_MARGIN) {
@@ -473,6 +487,7 @@
             }
         }, MATCH_INTERVAL_MS);
     }
+    
 
     function stopDetection() {
         if (detectionInterval) { clearInterval(detectionInterval); detectionInterval = null; }
