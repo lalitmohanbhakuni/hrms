@@ -250,8 +250,22 @@
     }
 
     function startDetection() {
+        const DEBUG = true;   // shows every score on screen + console
+
         const overlayCanvas = document.getElementById('kFaceOverlay');
         const ctx = overlayCanvas.getContext('2d');
+
+        // status line = message + (when DEBUG) the live numbers
+        function say(msg, d) {
+            if (DEBUG && d) {
+                const txt = Object.keys(d).map(k => k + '=' + d[k]).join(' ');
+                console.log('[kiosk dbg]', msg, d);
+                setStatus(msg + '<br><small style="font-size:12px;opacity:.85">' + txt + '</small>');
+            } else {
+                setStatus(msg);
+            }
+        }
+        const f2 = (v) => (typeof v === 'number' ? v.toFixed(2) : 'n/a');
 
         detectionInterval = setInterval(async () => {
             if (isDetecting || !modelsLoaded || !video.videoWidth || actionInProgress) return;
@@ -275,14 +289,14 @@
                 if (faces.length === 0) {
                     target.classList.remove('detected');
                     resetMatch();
-                    setStatus('👤 Please look at the camera');
+                    say('👤 Please look at the camera');
                     return;
                 }
 
                 // 2. Multiple faces
                 if (faces.length > 1) {
                     resetMatch();
-                    setStatus('⚠️ Multiple faces detected. Only 1 person allowed.');
+                    say('⚠️ Multiple faces detected. Only 1 person allowed.');
                     return;
                 }
 
@@ -290,23 +304,32 @@
                 const box = face.box; // [x, y, w, h]
                 target.classList.add('detected');
 
+                const realScore = typeof face.real === 'number' ? face.real : 0;
+                const liveScore = typeof face.live === 'number' ? face.live : 0;
+                const ang = face.rotation && face.rotation.angle;
+
+                // numbers shown in DEBUG
+                const base = {
+                    real: f2(face.real), live: f2(face.live), box: f2(face.boxScore),
+                    w: Math.round(box[2]),
+                    yaw: f2(ang && ang.yaw), pitch: f2(ang && ang.pitch),
+                };
+
                 // 3. Distance from camera
                 if (box[2] < MIN_FACE_WIDTH) {
                     resetMatch();
-                    setStatus('🚶 Please come closer to the camera');
+                    say('🚶 Please come closer to the camera', base);
                     return;
                 }
 
-                // 4. Mesh must exist (face fully visible)
+                // 4. Mesh must exist
                 if (!face.mesh || face.mesh.length === 0) {
                     resetMatch();
-                    setStatus('🚫 Face partially covered. Please remove hands/masks.');
+                    say('🚫 Face partially covered. Please remove hands/masks.', base);
                     return;
                 }
 
-                // 5. Anti-spoof (photo / screen). NOTE: these are SCORES, not booleans.
-                const realScore = typeof face.real === 'number' ? face.real : 0;
-                const liveScore = typeof face.live === 'number' ? face.live : 0;
+                // 5. Anti-spoof + liveness (SCORES, not booleans)
                 const isFake = realScore < REAL_MIN;
 
                 ctx.strokeStyle = isFake ? '#ef4444' : '#10b981';
@@ -316,70 +339,76 @@
                 if (isFake) {
                     drawLabel(ctx, box, 'FAKE DETECTED', '#ef4444');
                     resetMatch();
-                    setStatus('🚫 Fake face detected');
+                    say('🚫 Fake face detected (need real ≥ ' + REAL_MIN + ')', base);
                     return;
                 }
                 if (liveScore < LIVE_MIN) {
                     drawLabel(ctx, box, 'Checking...', '#f59e0b');
                     resetMatch();
-                    setStatus('👁 Look at the camera and hold still');
+                    say('👁 Hold still, look at camera (need live ≥ ' + LIVE_MIN + ')', base);
                     return;
                 }
 
                 // 6. Detector confidence
                 if (face.boxScore < BOX_SCORE_MIN) {
                     resetMatch();
-                    setStatus('👤 Poor lighting. Please look straight.');
+                    say('👤 Poor lighting. Please look straight. (need box ≥ ' + BOX_SCORE_MIN + ')', base);
                     return;
                 }
 
                 // 7. Head pose
-                const ang = face.rotation && face.rotation.angle;
                 if (ang && (Math.abs(ang.yaw || 0) > MAX_ANGLE || Math.abs(ang.pitch || 0) > MAX_ANGLE)) {
                     resetMatch();
-                    setStatus('👤 Please look straight at the camera');
+                    say('👤 Please look straight at the camera', base);
                     return;
                 }
 
-                // 8. Centering
+                // 8. Centering (relative to video size so it works on phone + laptop)
                 const dx = (box[0] + box[2] / 2) - video.videoWidth / 2;
                 const dy = (box[1] + box[3] / 2) - video.videoHeight / 2;
-                if (dx < -80)  { resetMatch(); setStatus('⬅️ Move slightly RIGHT'); return; }
-                if (dx >  80)  { resetMatch(); setStatus('➡️ Move slightly LEFT');  return; }
-                if (dy < -100) { resetMatch(); setStatus('⬇️ Move slightly DOWN');  return; }
-                if (dy >  100) { resetMatch(); setStatus('⬆️ Move slightly UP');    return; }
+                const tolX = video.videoWidth * 0.15;
+                const tolY = video.videoHeight * 0.20;
+                if (dx < -tolX) { resetMatch(); say('⬅️ Move slightly RIGHT', base); return; }
+                if (dx >  tolX) { resetMatch(); say('➡️ Move slightly LEFT',  base); return; }
+                if (dy < -tolY) { resetMatch(); say('⬇️ Move slightly DOWN',  base); return; }
+                if (dy >  tolY) { resetMatch(); say('⬆️ Move slightly UP',    base); return; }
 
                 // 9. Embedding must exist
                 if (!face.embedding || face.embedding.length !== 1024) {
                     resetMatch();
-                    setStatus('👤 Hold still...');
+                    say('👤 Hold still... (no embedding)', base);
                     return;
                 }
                 if (!descriptorVectors.length) {
-                    setStatus('⚠️ No employees loaded');
+                    say('⚠️ No employees loaded');
                     return;
                 }
 
                 // 10. Match (per employee + runner-up check)
-                setStatus('👤 Hold still...');
                 const { first, second } = matchEmployee(face.embedding);
+                const mdbg = Object.assign({}, base, {
+                    best: first ? f2(first.sim) : 'none',
+                    second: second ? f2(second.sim) : 'none',
+                    who: first ? first.meta.name : '-',
+                });
 
                 if (!first || first.sim < SIM_MIN) {
                     console.log('[Security] Rejected. best =', first ? first.sim.toFixed(3) : 'none');
                     drawLabel(ctx, box, 'Not recognized', '#f59e0b');
                     resetMatch();
-                    setStatus('👤 Face not recognized. Move closer.');
+                    say('👤 Face not recognized. (need best ≥ ' + SIM_MIN + ')', mdbg);
                     return;
                 }
                 if (second && (first.sim - second.sim) < SIM_MARGIN) {
                     console.log(`[Security] Ambiguous. best=${first.sim.toFixed(3)} second=${second.sim.toFixed(3)}`);
                     resetMatch();
-                    setStatus('⚠️ Face confused. Look straight.');
+                    say('⚠️ Face confused. Look straight.', mdbg);
                     return;
                 }
 
                 const info = first.meta;
                 drawLabel(ctx, box, info.name, '#10b981');
+                say('👤 Hold still...', mdbg);
 
                 // 11. Consecutive hits for the SAME employee (collect embeddings)
                 if (lastMatch.id === info.id) {
@@ -391,14 +420,12 @@
                 }
 
                 if (lastMatch.count >= HITS_NEEDED) {
-                    // Average all collected frames -> more stable embedding
                     const n = lastMatch.embs.length;
                     const avgEmb = new Float32Array(1024);
                     for (const e of lastMatch.embs) {
                         for (let i = 0; i < 1024; i++) avgEmb[i] += e[i] / n;
                     }
 
-                    // Re-match using the averaged embedding
                     const m = matchEmployee(avgEmb);
                     const ok = m.first && m.first.meta.id === info.id &&
                                m.first.sim >= SIM_MIN &&
