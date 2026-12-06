@@ -1,6 +1,10 @@
 /* ═══════════════════════════════════════════════════════════════
-   kiosk.js v6 — @vladmandic/human (hardened matching + averaged embedding)
-   Works with kiosk_clock_api_fixed.py (server re-verifies identity)
+   kiosk.js v7 — @vladmandic/human
+   - Human result caching disabled (fresh embedding every frame)
+   - stale / duplicate embeddings are never counted as hits
+   - thresholds in ONE place (calibrate with calibrate_faces.py)
+   - employee vectors auto-refresh while idle
+   Works with kiosk_clock_api_REPLACE_v3.py
    ═══════════════════════════════════════════════════════════════ */
 
 (function () {
@@ -46,19 +50,26 @@
     const clockEl       = document.getElementById('kClock');
 
     // ═══════════════════════════════════════════════════════
-    // TUNING — calibrate SIM_MIN with real data (see console logs)
-    // Must be >= the server's KIOSK_FACE_SIM_MIN to be useful.
+    // TUNING  (all thresholds live here)
+    // SIM_MIN must equal KIOSK_FACE_SIM_MIN in Django settings.
+    // Set SIM_MIN with calibrate_faces.py + your own stranger/photo tests.
     // ═══════════════════════════════════════════════════════
-    const MATCH_INTERVAL_MS = 250;
-    const HITS_NEEDED       = 4;      // consecutive good frames for the SAME employee
-    const SIM_MIN           = 0.80;   // best employee must reach this (Human similarity scale)
+    const DEBUG             = true;   // PRODUCTION: set false (it shows scores on screen)
+    const MATCH_INTERVAL_MS = 200;
+    const HITS_NEEDED       = 4;      // fresh good frames for the SAME employee
+    const SIM_MIN           = 0.70;   // provisional — calibrate!
     const SIM_MARGIN        = 0.06;   // best must beat 2nd-best EMPLOYEE by this
-    const REAL_MIN          = 0.30;   // anti-spoof score
+    const NEAR_MISS         = 0.05;   // same person just under SIM_MIN = skip frame, not reset
+    const REAL_MIN          = 0.50;   // anti-spoof (photo/screen) — test with a photo!
     const LIVE_MIN          = 0.50;   // liveness score
     const BOX_SCORE_MIN     = 0.80;   // detector confidence
-    const MIN_FACE_WIDTH    = 120;    // px — must be close to camera
-    const MAX_ANGLE         = 0.35;   // rad — yaw / pitch limit
+    const MIN_FACE_WIDTH    = 120;    // px
+    const MAX_FACE_RATIO    = 0.50;   // face wider than 50% of frame = too close
+    const MAX_ANGLE         = 0.35;   // rad (yaw / pitch)
+    const MAX_MISSES        = 2;      // soft-gate bad frames tolerated before counter resets
+    const ALLOW_STALE       = false;  // true = count identical (cached) embeddings (fallback only)
     const MAX_CAMERA_TIME_MS = 45000;
+    const VECTOR_REFRESH_MS  = 120000; // reload employee vectors every 2 min while idle
 
     // ── State ──
     let human = null;
@@ -74,9 +85,10 @@
     let actionInProgress = false;
     let cameraStartTime = 0;
     let isDetecting = false;
-    let lastMatch = { id: null, count: 0, sims: [], embs: [] };
+    let prevEmb = null;
+    let lastMatch = { id: null, count: 0, sims: [], embs: [], misses: 0 };
 
-    function resetMatch() { lastMatch = { id: null, count: 0, sims: [], embs: [] }; }
+    function resetMatch() { lastMatch = { id: null, count: 0, sims: [], embs: [], misses: 0 }; }
 
     // ── Live clock ──
     setInterval(() => {
@@ -86,7 +98,7 @@
     function setStatus(msg) { statusEl.innerHTML = msg; }
 
     // ═══════════════════════════════════════════════════════
-    // SOUND (single shared AudioContext — old code leaked one per beep)
+    // SOUND
     // ═══════════════════════════════════════════════════════
     let audioCtx = null;
     function beep(freq, duration) {
@@ -139,15 +151,16 @@
         const config = {
             backend: 'webgl',
             modelBasePath: '/static/vendor/human/models',
+            cacheSensitivity: 0,          // 0 = never reuse results because "image looks similar"
             face: {
                 enabled: true,
-                detector: { rotation: true, maxDetected: 2, minConfidence: 0.80 }, // 2 so we can detect "multiple faces"
-                mesh: { enabled: true },
-                description: { enabled: true },
-                antispoof: { enabled: true },
-                liveness: { enabled: true },
-                emotion: { enabled: false },
-                iris: { enabled: false },
+                detector:    { rotation: true, maxDetected: 2, minConfidence: 0.80, skipFrames: 0, skipTime: 0 },
+                mesh:        { enabled: true },
+                description: { enabled: true, skipFrames: 0, skipTime: 0 },   // fresh embedding every frame
+                antispoof:   { enabled: true, skipFrames: 0, skipTime: 0 },
+                liveness:    { enabled: true, skipFrames: 0, skipTime: 0 },
+                emotion:     { enabled: false },
+                iris:        { enabled: false },
             },
             body: { enabled: false },
             hand: { enabled: false },
@@ -170,8 +183,8 @@
         }
     }
 
-    async function loadVectors() {
-        clockStatusEl.textContent = 'Loading employees...';
+    async function loadVectors(quiet) {
+        if (!quiet) clockStatusEl.textContent = 'Loading employees...';
         try {
             const res = await fetch(data.vectors_url + '?token=' + encodeURIComponent(data.token));
             const json = await res.json();
@@ -179,30 +192,31 @@
             employees = json.employees || [];
             countEl.textContent = employees.length;
 
-            descriptorVectors = [];
-            descriptorMeta = [];
+            const vecs = [], metas = [];
             employees.forEach(emp => {
                 const meta = { id: emp.employee_id, name: emp.full_name };
                 (emp.vectors || []).forEach(vec => {
                     if (Array.isArray(vec) && vec.length === 1024) {
-                        descriptorVectors.push(new Float32Array(vec));
-                        descriptorMeta.push(meta);
+                        vecs.push(new Float32Array(vec));
+                        metas.push(meta);
                     }
                 });
             });
+            descriptorVectors = vecs;
+            descriptorMeta = metas;
 
             clockStatusEl.textContent = `${employees.length} employees ready`;
         } catch (e) {
             console.error('[kiosk] Load vectors failed:', e);
-            clockStatusEl.textContent = 'Load failed';
+            if (!quiet) clockStatusEl.textContent = 'Load failed';
         }
     }
 
     // ═══════════════════════════════════════════════════════
-    // MATCHING — best score PER EMPLOYEE, then compare top-2 different employees
+    // MATCHING — best score PER EMPLOYEE, then top-2 different employees
     // ═══════════════════════════════════════════════════════
     function matchEmployee(embedding) {
-        const best = new Map(); // id -> { sim, meta }
+        const best = new Map();
         for (let i = 0; i < descriptorVectors.length; i++) {
             const sim = human.match.similarity(embedding, descriptorVectors[i]);
             const meta = descriptorMeta[i];
@@ -213,14 +227,22 @@
         return { first: ranked[0], second: ranked[1] };
     }
 
+    // exact-equality test: a cached embedding is byte-identical to the previous one
+    function sameEmbedding(a, b) {
+        if (!a || !b || a.length !== b.length) return false;
+        let d = 0;
+        for (let i = 0; i < a.length; i++) d += Math.abs(a[i] - b[i]);
+        return d < 1e-9;
+    }
+
     // ═══════════════════════════════════════════════════════
-    // CAMERA
+    // CAMERA  (640x480 — same as face-register.js)
     // ═══════════════════════════════════════════════════════
     async function startCamera() {
         try {
             if (currentStream) currentStream.getTracks().forEach(t => t.stop());
             currentStream = await navigator.mediaDevices.getUserMedia({
-                video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: 'user' }
+                video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' }
             });
             video.srcObject = currentStream;
             return true;
@@ -250,19 +272,13 @@
     }
 
     function startDetection() {
-        const DEBUG      = true;  // shows scores on screen + (throttled) console
-        const MAX_MISSES = 2;     // soft-gate failures tolerated before the hit counter resets
-
         const overlayCanvas = document.getElementById('kFaceOverlay');
         const ctx = overlayCanvas.getContext('2d');
-
         const f2 = (v) => (typeof v === 'number' ? v.toFixed(2) : 'n/a');
 
-        // ── status line: only touch the DOM when the text really changed ──
         let lastHtml = '';
         function show(html) { if (html !== lastHtml) { lastHtml = html; setStatus(html); } }
 
-        // ── console log, max once per 800 ms (logging every frame slows phones) ──
         let lastLogAt = 0;
         function dlog() {
             if (!DEBUG) return;
@@ -282,8 +298,7 @@
             }
         }
 
-        // soft failure: one bad frame (blink, small head move, light flicker) does NOT
-        // wipe the hit counter immediately; only after MAX_MISSES bad frames in a row.
+        // soft failure: a bad frame does not wipe progress until MAX_MISSES in a row
         function soft(msg, d) {
             lastMatch.misses = (lastMatch.misses || 0) + 1;
             if (lastMatch.misses > MAX_MISSES) resetMatch();
@@ -301,7 +316,6 @@
 
             isDetecting = true;
             try {
-                // only resize canvas when needed (resizing every frame is slow on phones)
                 if (overlayCanvas.width !== video.videoWidth)   overlayCanvas.width  = video.videoWidth;
                 if (overlayCanvas.height !== video.videoHeight) overlayCanvas.height = video.videoHeight;
                 ctx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
@@ -310,8 +324,7 @@
                 const result = await human.detect(video);
                 const ms = Math.round(performance.now() - t0);
 
-                // user may have cancelled / already submitted while detect() was running
-                if (actionInProgress || !detectionInterval) return;
+                if (actionInProgress || !detectionInterval) return;   // cancelled meanwhile
 
                 const faces = result.face || [];
 
@@ -346,10 +359,8 @@
                 };
 
                 // 3. Distance from camera (soft)
-                if (box[2] < MIN_FACE_WIDTH) {
-                    soft('🚶 Please come closer to the camera', base);
-                    return;
-                }
+                if (box[2] < MIN_FACE_WIDTH) { soft('🚶 Please come closer to the camera', base); return; }
+                if (box[2] > video.videoWidth * MAX_FACE_RATIO) { soft('↔️ Please move back a little', base); return; }
 
                 // 4. Mesh must exist (soft)
                 if (!face.mesh || face.mesh.length === 0) {
@@ -357,9 +368,8 @@
                     return;
                 }
 
-                // 5. Anti-spoof (HARD: reset immediately) + liveness (soft)
+                // 5. Anti-spoof (HARD) + liveness (soft)
                 const isFake = realScore < REAL_MIN;
-
                 ctx.strokeStyle = isFake ? '#ef4444' : '#10b981';
                 ctx.lineWidth = 4;
                 ctx.strokeRect(box[0], box[1], box[2], box[3]);
@@ -388,7 +398,7 @@
                     return;
                 }
 
-                // 8. Centering (soft, relative to video size)
+                // 8. Centering (soft)
                 const dx = (box[0] + box[2] / 2) - video.videoWidth / 2;
                 const dy = (box[1] + box[3] / 2) - video.videoHeight / 2;
                 const tolX = video.videoWidth * 0.15;
@@ -408,8 +418,18 @@
                     return;
                 }
 
-                // 10. Match (per employee + runner-up check) — HARD: always resets
-                const { first, second } = matchEmployee(face.embedding);
+                // 9b. Stale (cached) embedding? identical to previous frame -> do not count it
+                const emb = Array.from(face.embedding);
+                const stale = sameEmbedding(emb, prevEmb);
+                prevEmb = emb;
+                base.stale = stale ? 'YES' : 'no';
+                if (stale && !ALLOW_STALE) {
+                    say('👤 Hold still...', base);
+                    return;
+                }
+
+                // 10. Match (per employee + runner-up check)
+                const { first, second } = matchEmployee(emb);
                 const mdbg = Object.assign({}, base, {
                     best: first ? f2(first.sim) : 'none',
                     second: second ? f2(second.sim) : 'none',
@@ -419,8 +439,14 @@
                 if (!first || first.sim < SIM_MIN) {
                     dlog('[Security] Rejected. best =', first ? first.sim.toFixed(3) : 'none');
                     drawLabel(ctx, box, 'Not recognized', '#f59e0b');
-                    resetMatch();
-                    say('👤 Face not recognized. (need best ≥ ' + SIM_MIN + ')', mdbg);
+                    // same person already tracked and only slightly under threshold:
+                    // skip this frame (NOT added to the average) instead of wiping progress
+                    if (first && lastMatch.id === first.meta.id && first.sim >= SIM_MIN - NEAR_MISS) {
+                        soft('👤 Hold still...', mdbg);
+                    } else {
+                        resetMatch();
+                        say('👤 Face not recognized. (need best ≥ ' + SIM_MIN + ')', mdbg);
+                    }
                     return;
                 }
                 if (second && (first.sim - second.sim) < SIM_MARGIN) {
@@ -433,15 +459,15 @@
                 const info = first.meta;
                 drawLabel(ctx, box, info.name, '#10b981');
 
-                // 11. Consecutive hits for the SAME employee (collect embeddings)
+                // 11. Consecutive FRESH hits for the SAME employee
                 if (lastMatch.id === info.id) {
                     lastMatch.count += 1;
                     lastMatch.sims.push(first.sim);
-                    lastMatch.embs.push(Array.from(face.embedding));
+                    lastMatch.embs.push(emb);
                 } else {
-                    lastMatch = { id: info.id, count: 1, sims: [first.sim], embs: [Array.from(face.embedding)], misses: 0 };
+                    lastMatch = { id: info.id, count: 1, sims: [first.sim], embs: [emb], misses: 0 };
                 }
-                lastMatch.misses = 0;   // a good frame clears the miss budget
+                lastMatch.misses = 0;
 
                 say('👤 Hold still... ' + lastMatch.count + '/' + HITS_NEEDED, mdbg);
 
@@ -459,7 +485,7 @@
 
                     if (ok) {
                         target.classList.add('matched');
-                        console.log('[kiosk Data] client sim =', m.first.sim.toFixed(3), 'id =', info.id);
+                        console.log('[kiosk] client sim =', m.first.sim.toFixed(3), 'id =', info.id);
                         await sendAttendance(info, m.first.sim, avgEmb);
                     } else {
                         console.log('[Security] Averaged match failed. best =', m.first ? m.first.sim.toFixed(3) : 'none');
@@ -506,7 +532,6 @@
 
             if (!res.ok) {
                 beepError();
-                // Don't show the matched name when the server rejected the scan
                 showResult('danger', 'la-exclamation-triangle', '', json.error || 'Failed', '');
                 scheduleReset(5000);
                 return;
@@ -561,6 +586,7 @@
 
         clearResetTimer();
         resetMatch();
+        prevEmb = null;
         target.classList.remove('detected', 'matched');
 
         activeAction = action;
@@ -589,6 +615,7 @@
         actionInProgress = false;
         activeAction = null;
         resetMatch();
+        prevEmb = null;
         target.classList.remove('detected', 'matched');
         beep(400, 0.1);
         showIdle();
@@ -606,9 +633,14 @@
         showIdle();
     });
 
+    // newly registered faces appear without a manual page refresh
+    setInterval(() => {
+        if (modelsLoaded && !actionInProgress && !detectionInterval) loadVectors(true);
+    }, VECTOR_REFRESH_MS);
+
     // ── INIT ──
     (async function init() {
-        console.log('[kiosk] Init');
+        console.log('[kiosk] Init v7');
         clockStatusEl.textContent = 'Loading...';
         await loadModels();
         await loadVectors();

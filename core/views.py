@@ -8516,17 +8516,38 @@ def face_manage(request, user_id):
 @company_required
 def face_save_api(request):
     """
-    API endpoint: receives 5 face vectors from the client
-    Encrypts and stores.
+    API endpoint: receives 5 face vectors (1024 floats each) from face-register.js,
+    validates them, encrypts and stores them.
+
+    Checks: exactly 5 numeric 1024-d vectors, not blank/flat, the 5 samples belong to
+    the SAME person, the face is not already registered under ANOTHER employee.
+    All similarity checks use the same formula as the kiosk (Human match.similarity).
     """
     import json
     import struct
-    import math
+    import logging
+    import numpy as np
+    from django.conf import settings
+    from django.core.cache import cache
+    from django.db import transaction
     from django.http import JsonResponse
+    from django.utils import timezone
     from .utils import (
         get_user_company, face_registration_available,
         encrypt_face_vector, decrypt_face_vector
     )
+
+    logger = logging.getLogger(__name__)
+
+    # ── Settings (override in settings.py) ──
+    DUP_SIM             = getattr(settings, 'KIOSK_DUP_SIM', 0.85)               # same face under another employee
+    TEMPLATE_CONSIST_MIN = getattr(settings, 'KIOSK_TEMPLATE_CONSIST_MIN', 0.45)  # 5 samples = same person
+
+    def _human_sim_matrix(A, B, multiplier=25, vmin=0.2, vmax=0.8):
+        # Same formula as Human's match.similarity (same scale as the kiosk)
+        d2 = ((A[:, None, :] - B[None, :, :]) ** 2).sum(axis=2)
+        norm = np.maximum(0.0, 100.0 - np.sqrt(multiplier * d2)) / 100.0
+        return (np.clip(norm, vmin, vmax) - vmin) / (vmax - vmin)
 
     if request.method != 'POST':
         return JsonResponse({'error': 'POST required'}, status=405)
@@ -8540,108 +8561,122 @@ def face_save_api(request):
     except json.JSONDecodeError:
         return JsonResponse({'error': 'Invalid JSON'}, status=400)
 
-    employee_id = data.get('employee_id')
-    vectors = data.get('vectors')   # list of 5 lists (each 1024 floats)
-    consent_name = (data.get('consent_name') or '').strip()
-    model_version = data.get('model_version', 'human-3.3.6')
+    employee_id   = data.get('employee_id')
+    vectors       = data.get('vectors')   # list of 5 lists (each 1024 floats)
+    consent_name  = (data.get('consent_name') or '').strip()
+    model_version = str(data.get('model_version') or 'human-3.3.6')[:32]
 
-    # ── 1. Basic Validation ──
+    # ── 1. Basic validation ──
     if not employee_id:
         return JsonResponse({'error': 'employee_id required'}, status=400)
-    
-    if not vectors or len(vectors) != 5:
+
+    if not isinstance(vectors, list) or len(vectors) != 5:
         return JsonResponse({'error': 'Need exactly 5 face samples'}, status=400)
-        
+
     for v in vectors:
         if not isinstance(v, list) or len(v) != 1024:
             return JsonResponse({'error': 'Each vector must have 1024 floats'}, status=400)
-            
+
     if not consent_name:
         return JsonResponse({'error': 'Consent name required'}, status=400)
 
-    # ── 2. Quality Check (Blurry/Dark Photo Prevention) ──
-    # Standard Deviation check using math (Numpy ki zaroorat nahi hai)
-    for i, v in enumerate(vectors):
-        mean = sum(v) / len(v)
-        variance = sum((x - mean) ** 2 for x in v) / len(v)
-        std_dev = math.sqrt(variance)
-        
-        if std_dev < 0.01: 
-            return JsonResponse({'error': f'Face sample {i+1} is too blurry or dark. Please re-register in better light.'}, status=400)
+    try:
+        arr = np.array(vectors, dtype=np.float32)          # shape (5, 1024)
+    except (TypeError, ValueError):
+        return JsonResponse({'error': 'Vectors must contain numbers only'}, status=400)
+    if arr.shape != (5, 1024) or not np.all(np.isfinite(arr)):
+        return JsonResponse({'error': 'Invalid face data'}, status=400)
+
+    # ── 2. Quality check (flat / empty vectors = bad capture) ──
+    for i in range(5):
+        if float(np.std(arr[i])) < 0.01:
+            return JsonResponse(
+                {'error': f'Face sample {i+1} is too blurry or dark. Please re-register in better light.'},
+                status=400)
 
     # Employee must belong to this company
-    employee = EmployeeProfile.objects.filter(
-        id=employee_id, company=company
-    ).first()
+    employee = EmployeeProfile.objects.filter(id=employee_id, company=company).first()
     if not employee:
         return JsonResponse({'error': 'Employee not found'}, status=404)
 
-    # ── 3. DUPLICATE FACE CHECK ──
+    # ── 3. The 5 samples must be the same person ──
+    S = _human_sim_matrix(arr, arr)
+    mean_to_others = (S.sum(axis=1) - np.diag(S)) / 4.0
+    if float(mean_to_others.min()) < TEMPLATE_CONSIST_MIN:
+        logger.warning(f'[face-register] inconsistent samples for {employee.employee_id}: '
+                       f'{[round(float(x), 2) for x in mean_to_others]}')
+        return JsonResponse({
+            'error': 'The 5 samples do not look like the same person. '
+                     'Make sure only ONE person is in front of the camera and try again.'
+        }, status=400)
+
+    # ── 4. DUPLICATE FACE CHECK (same person under another employee) ──
+    # Old check used cosine > 0.75 on vector_1 only: far too loose for these
+    # embeddings, it could flag two different people as "duplicate".
     existing_creds = FaceCredential.objects.filter(
         company=company, is_active=True
-    ).exclude(employee=employee)
-
-    new_vec = vectors[0] 
+    ).exclude(employee=employee).select_related('employee')
 
     for cred in existing_creds:
-        try:
-            encrypted = bytes(getattr(cred, 'vector_1'))
-            if not encrypted:
+        stored = []
+        for _i in range(1, 6):
+            try:
+                blob = getattr(cred, f'vector_{_i}')
+                if not blob:
+                    continue
+                raw = decrypt_face_vector(bytes(blob))
+                stored.append(np.array(struct.unpack('1024f', raw), dtype=np.float32))
+            except Exception:
                 continue
-            
-            raw = decrypt_face_vector(encrypted)
-            stored_vec = list(struct.unpack('1024f', raw))
-
-            # Cosine Similarity
-            dot_product = sum(a * b for a, b in zip(new_vec, stored_vec))
-            norm_new = math.sqrt(sum(a * a for a in new_vec))
-            norm_stored = math.sqrt(sum(b * b for b in stored_vec))
-            
-            similarity = dot_product / (norm_new * norm_stored) if (norm_new > 0 and norm_stored > 0) else 0
-
-            if similarity > 0.75:
-                return JsonResponse({
-                    'error': f'Duplicate Face! Yeh face pehle se {cred.employee.full_name} ({cred.employee.employee_id}) ke naam par registered hai.'
-                }, status=400)
-                
-        except Exception as e:
+        if not stored:
             continue
 
-    # ── 4. Convert vectors to bytes and encrypt ──
+        best = float(_human_sim_matrix(arr, np.vstack(stored)).max())
+        if best >= DUP_SIM:
+            logger.warning(f'[face-register] duplicate: {employee.employee_id} vs '
+                           f'{cred.employee.employee_id} sim={best:.3f}')
+            return JsonResponse({
+                'error': f'Duplicate Face! Yeh face pehle se {cred.employee.full_name} '
+                         f'({cred.employee.employee_id}) ke naam par registered hai.'
+            }, status=400)
+
+    # ── 5. Convert vectors to bytes and encrypt ──
     encrypted_vectors = []
-    for v in vectors:
-        raw_bytes = struct.pack('1024f', *v)
+    for i in range(5):
+        raw_bytes = struct.pack('1024f', *arr[i].tolist())
         encrypted_vectors.append(encrypt_face_vector(raw_bytes))
 
-    # ── 5. Save or update credential ──
-    credential, created = FaceCredential.objects.update_or_create(
-        employee=employee,
-        defaults={
-            'company':        company,
-            'vector_1':       encrypted_vectors[0],
-            'vector_2':       encrypted_vectors[1],
-            'vector_3':       encrypted_vectors[2],
-            'vector_4':       encrypted_vectors[3],
-            'vector_5':       encrypted_vectors[4],
-            'is_active':      True,
-            'registered_by':  request.user,
-            'model_version':  model_version,
-        },
-    )
+    # ── 6. Save credential + consent together ──
+    with transaction.atomic():
+        credential, created = FaceCredential.objects.update_or_create(
+            employee=employee,
+            defaults={
+                'company':        company,
+                'vector_1':       encrypted_vectors[0],
+                'vector_2':       encrypted_vectors[1],
+                'vector_3':       encrypted_vectors[2],
+                'vector_4':       encrypted_vectors[3],
+                'vector_5':       encrypted_vectors[4],
+                'is_active':      True,
+                'registered_by':  request.user,
+                'model_version':  model_version,
+            },
+        )
 
-    # ── 6. Consent record ──
-    from django.utils import timezone
-    FaceRegistrationConsent.objects.update_or_create(
-        employee=employee,
-        defaults={
-            'company':              company,
-            'consent_given':        True,
-            'consent_given_at':     timezone.now(),
-            'employee_signature':   consent_name,
-            'witnessed_by':         request.user,
-            'revoked':              False,
-        },
-    )
+        FaceRegistrationConsent.objects.update_or_create(
+            employee=employee,
+            defaults={
+                'company':              company,
+                'consent_given':        True,
+                'consent_given_at':     timezone.now(),
+                'employee_signature':   consent_name,
+                'witnessed_by':         request.user,
+                'revoked':              False,
+            },
+        )
+
+    # kiosk caches decrypted vectors for 60 s — clear so the new face works at once
+    cache.delete(f'kiosk_faces_{company.id}')
 
     return JsonResponse({
         'success':      True,
@@ -8893,8 +8928,16 @@ def kiosk_get_vectors(request):
 
 
 
+# ═══════════════════════════════════════════════════════════════
+# SIMPLE REPLACE: delete your old kiosk_clock_api function (with its
+# decorators) and paste this whole block. Needs: pip install numpy
+# Imports needed at top of views file: csrf_exempt and ratelimit
+#   from django.views.decorators.csrf import csrf_exempt
+#   from django_ratelimit.decorators import ratelimit   # your existing import
+# ═══════════════════════════════════════════════════════════════
+
 # ── Rate limits ──
-@ratelimit(key='ip',                rate='60/m', method='POST', block=True)
+@ratelimit(key='ip',                    rate='60/m', method='POST', block=True)
 @ratelimit(key='header:x-kiosk-client', rate='30/m', method='POST', block=True)
 @csrf_exempt
 def kiosk_clock_api(request):
@@ -8915,6 +8958,7 @@ def kiosk_clock_api(request):
     from datetime import timedelta
     import json
     import time
+    import hashlib
     import struct
     import logging
     import numpy as np          # pip install numpy
@@ -8923,7 +8967,7 @@ def kiosk_clock_api(request):
 
     # ── Face-match settings (can be overridden in settings.py) ──
     from django.conf import settings
-    FACE_SIM_MIN    = getattr(settings, 'KIOSK_FACE_SIM_MIN', 0.80)     # calibrate with real data
+    FACE_SIM_MIN    = getattr(settings, 'KIOSK_FACE_SIM_MIN', 0.70)     # MUST equal SIM_MIN in kiosk.js; calibrate with calibrate_faces.py
     FACE_SIM_MARGIN = getattr(settings, 'KIOSK_FACE_SIM_MARGIN', 0.06)
     FACE_CACHE_TTL  = 60
 
@@ -9004,7 +9048,7 @@ def kiosk_clock_api(request):
 
     # ── 5. Liveness flag (client-side only; cannot be verified by server) ──
     if not liveness_verified:
-        return JsonResponse({'error': 'Liveness verification required. Please blink at the camera.'}, status=400)
+        return JsonResponse({'error': 'Liveness verification required.'}, status=400)
 
     # ── 6. Kiosk token / activation / session ──
     kiosk = KioskDevice.objects.filter(device_token=token, is_active=True).first()
@@ -9014,6 +9058,17 @@ def kiosk_clock_api(request):
         return JsonResponse({'error': 'Kiosk not activated. Please enter PIN first.'}, status=403)
     if request.session.get('kiosk_session_token') != token:
         return JsonResponse({'error': 'Kiosk session required. Please reload.'}, status=403)
+
+    # ── 6b. Replay protection ──
+    # A live camera never produces the exact same 1024 numbers twice. If the same
+    # descriptor arrives again within 10 minutes it was captured and re-sent.
+    # (Needs a cache shared by all workers, e.g. Redis/Memcached/DB; with per-process
+    #  LocMemCache it only protects within one worker.)
+    _arr = np.round(np.array(live_descriptor, dtype=np.float32), 3)
+    _replay_key = f'kiosk_replay_{kiosk.id}_' + hashlib.sha256(_arr.tobytes()).hexdigest()
+    if not cache.add(_replay_key, 1, 600):
+        logger.warning(f'[kiosk] Replay rejected for {kiosk.name}')
+        return JsonResponse({'error': 'Duplicate scan rejected. Please scan again.'}, status=403)
 
     client_fp = (data.get('fingerprint') or '').strip()
     if kiosk.device_fingerprint and client_fp and client_fp != kiosk.device_fingerprint:
@@ -9063,8 +9118,13 @@ def kiosk_clock_api(request):
         return JsonResponse({'error': 'No faces registered in this company'}, status=404)
 
     # Log every score so you can calibrate thresholds from real data
-    logger.info(f'[kiosk-verify] best={best_sim:.3f} second={second_sim:.3f} '
-                f'best_emp={best_emp_id} claimed={employee_id}')
+    # (warning level so it shows in journalctl; set KIOSK_DEBUG_SCORES=False in settings after calibration)
+    _score_msg = (f'[kiosk-verify] best={best_sim:.3f} second={second_sim:.3f} '
+                  f'best_emp={best_emp_id} claimed={employee_id}')
+    if getattr(settings, 'KIOSK_DEBUG_SCORES', True):
+        logger.warning(_score_msg)
+    else:
+        logger.info(_score_msg)
 
     # The employee we trust is the one the SERVER matched, not what the browser sent
     matched_employee = EmployeeProfile.objects.filter(
@@ -9301,6 +9361,7 @@ def kiosk_clock_api(request):
         'check_in':    timezone.localtime(att.check_in_time).strftime('%I:%M %p') if att.check_in_time else None,
         'check_out':   timezone.localtime(att.check_out_time).strftime('%I:%M %p') if att.check_out_time else None,
     })
+
 
 
 def kiosk_manifest(request):

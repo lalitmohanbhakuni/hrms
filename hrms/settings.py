@@ -162,7 +162,9 @@ LOGGING = {
     },
     'loggers': {
         'django':  {'handlers': _handlers, 'level': 'ERROR', 'propagate': False},
-        'core':    {'handlers': _handlers, 'level': 'ERROR', 'propagate': False},
+        # WARNING (was ERROR): kiosk face-match scores/rejections are logged at WARNING
+        # ([kiosk-verify] best=... / [kiosk] SECURITY ...). With ERROR they were hidden.
+        'core':    {'handlers': _handlers, 'level': 'WARNING', 'propagate': False},
         # Silence bot probes with fake Host headers.
         # DisallowedHost is raised for requests outside ALLOWED_HOSTS.
         # They still return a clean 400 (handled by error_400 in views.py),
@@ -258,6 +260,21 @@ DATABASES = {
         conn_max_age=600,
         ssl_require=IS_PRODUCTION and not _is_sqlite,   # ← SQLite pe SSL skip
     )
+}
+
+
+# ═══════════════════════════════════════════════════════════
+#  CACHE — shared between all workers / the dev server's reloader
+#  (default LocMemCache is per-process: the kiosk face cache and the
+#   replay-protection keys would not be shared between gunicorn workers)
+#  Add  django_cache/  to .gitignore
+# ═══════════════════════════════════════════════════════════
+
+CACHES = {
+    'default': {
+        'BACKEND': 'django.core.cache.backends.filebased.FileBasedCache',
+        'LOCATION': str(BASE_DIR / 'django_cache'),
+    }
 }
 
 
@@ -503,3 +520,18 @@ class PermissionsPolicyMiddleware:
 WEBAUTHN_RP_ID = os.environ.get('WEBAUTHN_RP_ID', 'localhost')
 WEBAUTHN_RP_NAME = os.environ.get('WEBAUTHN_RP_NAME', 'NitoHR')
 WEBAUTHN_ORIGIN = os.environ.get('WEBAUTHN_ORIGIN', 'http://localhost:8000')
+
+
+# ═══════════════════════════════════════════════════════════
+#  KIOSK FACE RECOGNITION
+#  KIOSK_FACE_SIM_MIN must equal SIM_MIN in static kiosk.js.
+#  All are on Human's match.similarity scale (0..1).
+#  Calibrate with:  python manage.py shell < calibrate_faces.py
+#  Each can be overridden by an environment variable of the same name.
+# ═══════════════════════════════════════════════════════════
+
+KIOSK_FACE_SIM_MIN          = float(os.environ.get('KIOSK_FACE_SIM_MIN', '0.70'))          # live scan must reach this
+KIOSK_FACE_SIM_MARGIN       = float(os.environ.get('KIOSK_FACE_SIM_MARGIN', '0.06'))       # best must beat 2nd employee by this
+KIOSK_DUP_SIM               = float(os.environ.get('KIOSK_DUP_SIM', '0.85'))               # same face under 2 employees
+KIOSK_TEMPLATE_CONSIST_MIN  = float(os.environ.get('KIOSK_TEMPLATE_CONSIST_MIN', '0.45'))  # 5 register samples = same person
+KIOSK_DEBUG_SCORES          = env_bool('KIOSK_DEBUG_SCORES', default=True)                  # False after calibration
