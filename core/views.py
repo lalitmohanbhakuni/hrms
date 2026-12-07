@@ -1511,21 +1511,37 @@ def clock_out(request):
     
     if shift:
         # ═══════════════════════════════════════════════════
-        #  HALF-DAY CHECK (with grace period)
-        #  Rule: (worked_hours + grace) >= min_working_hours → Present
-        #        else → Half-Day
+        #  HALF-DAY CHECK (Dynamic & Fixed)
         # ═══════════════════════════════════════════════════
-        worked_hours = interval.total_seconds() / 3600
-        grace_hours = (shift.grace_period or 0) / 60
-        min_required = float(shift.min_working_hours or 8)
-        effective_hours = worked_hours + grace_hours
+        worked_mins = interval.total_seconds() / 60
+        grace_mins = float(shift.grace_period or 0)
         
-        if effective_hours < min_required:
-            is_half_day = True
-            final_status = 'Half-Day'
-        else:
+        # Shift ka required time nikaalo (Handle both Hours and Minutes)
+        min_required_mins = float(shift.min_working_hours or 480)
+        if min_required_mins < 24: 
+            min_required_mins = min_required_mins * 60  # Agar hours me save hai toh mins me badlo
+
+        effective_mins = worked_mins + grace_mins
+        
+        # 1. Agar 30 minute se kam kaam kiya = Absent
+        if worked_mins < 30:
+            is_half_day = False
+            final_status = 'Absent'
+        
+        # 2. Agar required minutes (ya usse 15 min kam) kaam kiya = Present
+        elif effective_mins >= (min_required_mins - 15):
             is_half_day = False
             final_status = 'Present'
+            
+        # 3. Agar aadhe time se zyada kaam kiya = Half-Day
+        elif effective_mins >= (min_required_mins / 2):
+            is_half_day = True
+            final_status = 'Half-Day'
+            
+        # 4. Agar aadhe time se bhi kam kaam kiya = Absent
+        else:
+            is_half_day = False
+            final_status = 'Absent'
 
         
         from .utils import get_shift_end_dt
@@ -1553,8 +1569,7 @@ def clock_out(request):
     attendance.overtime_minutes = overtime_minutes
     attendance.early_out_minutes = early_out_minutes
     attendance.is_half_day = is_half_day
-    if is_half_day:
-        attendance.status = final_status
+    attendance.status = final_status  # <-- Hamesha naya status save karo (Present, Half-Day, ya Absent)
     attendance.save()
 
     request.session.pop('device_verified', None)
