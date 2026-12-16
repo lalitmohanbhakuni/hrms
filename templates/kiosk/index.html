@@ -33,7 +33,13 @@
   .k-big-btn .hint{font-size:1.1rem;opacity:.85;font-weight:500}
   .k-btn-in,.k-panel.state-success{background:linear-gradient(135deg,#10b981,#059669)}
   .k-btn-in:hover{box-shadow:0 16px 50px rgba(16,185,129,.5)}
-  .k-btn-out,.k-panel.state-info{background:linear-gradient(135deg,#3b82f6,#2563eb)}
+  .k-panel.state-info{background:linear-gradient(135deg,#ef4444,#dc2626)}
+
+.k-btn-out{ background:linear-gradient(135deg,#3b82f6,#2563eb)}
+
+
+
+  /* .k-btn-out,.k-panel.state-info{background:linear-gradient(135deg,#3b82f6,#2563eb)} */
   .k-btn-out:hover{box-shadow:0 16px 50px rgba(59,130,246,.5)}
   .k-idle-info{text-align:center;margin-top:24px;color:#94a3b8;font-size:1.05rem}
 
@@ -109,6 +115,9 @@
     background: rgba(15, 23, 42, 0.9);
     transform: scale(1.05) rotate(180deg);
 }
+#kMatchSim { position:absolute; top:62px; left:50%; transform:translateX(-50%); z-index:6;
+             color:#fff; font:600 13px system-ui; text-shadow:0 1px 4px rgba(0,0,0,.6); }
+
 </style>
 
 
@@ -157,6 +166,16 @@
 
         <!-- ═══════════ SCREEN 2 — CAMERA ═══════════ -->
         <div class="k-screen" id="kCameraScreen">
+            <div class="center in process" style="display: flex; align-items: center; justify-content:center;">
+                <div id="kMatchBadge" class="hidden" style="padding: 8px 12px;
+    border-radius: 8px;
+    font-size: 24px;
+    font-weight: bold; margin-bottom: 12px">
+                    <span id="kMatchPct">0%</span><small> Match</small>
+                </div>
+                <!-- <div id="kMatchSim"></div> -->
+            </div>
+
             <div class="k-video-wrap">
                 <video id="kVideo" autoplay muted playsinline></video>
 

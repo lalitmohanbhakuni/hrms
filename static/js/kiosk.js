@@ -56,7 +56,7 @@
     // ═══════════════════════════════════════════════════════
     const DEBUG             = true;   // PRODUCTION: set false (it shows scores on screen)
     const MATCH_INTERVAL_MS = 200;
-    const HITS_NEEDED       = 4;      // fresh good frames for the SAME employee
+    const HITS_NEEDED       = 3;      // fresh good frames for the SAME employee
     const SIM_MIN           = 0.70;   // provisional — calibrate!
     const SIM_MARGIN        = 0.06;   // best must beat 2nd-best EMPLOYEE by this
     const NEAR_MISS         = 0.05;   // same person just under SIM_MIN = skip frame, not reset
@@ -275,7 +275,67 @@
         const overlayCanvas = document.getElementById('kFaceOverlay');
         const ctx = overlayCanvas.getContext('2d');
         const f2 = (v) => (typeof v === 'number' ? v.toFixed(2) : 'n/a');
+        const esc = (s) => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
+        // ===== UI elements =====
+        const progBar    = document.getElementById('kProgBar');
+        const progText   = document.getElementById('kProgText');
+        const matchBadge = document.getElementById('kMatchBadge');
+        const matchPctEl = document.getElementById('kMatchPct');
+        const matchSimEl = document.getElementById('kMatchSim');
+        const distDot    = document.getElementById('kDistDot');
+        const distZone   = document.getElementById('kDistZone');
+        const distText   = document.getElementById('kDistText');
+        const clamp01    = (v) => Math.max(0, Math.min(1, v));
+        const need       = (txt) => (DEBUG ? ' (' + txt + ')' : '');   // hide thresholds from users
+
+        // ===== progress: counts smoothly 0 -> 33 -> 66 -> 100 =====
+        let shownPct = 0, animRaf = 0;
+        function paint(p) {
+            if (progBar)  progBar.style.width = p + '%';
+            if (progText) progText.textContent = p + '%';
+            if (matchPctEl) matchPctEl.textContent = p + '%';
+            if (matchBadge) {
+                matchBadge.classList.toggle('hidden', p === 0);
+                matchBadge.style.background = p >= 100 ? '#10b981' : p >= 60 ? '#f59e0b' : '#6b7280';
+            }
+        }
+        function animateTo(target, ms) {
+            cancelAnimationFrame(animRaf);
+            const from = shownPct, t0 = performance.now(), dur = ms || 300;
+            (function tick(now) {
+                const k = Math.min(1, (now - t0) / dur);
+                shownPct = Math.round(from + (target - from) * k);
+                paint(shownPct);
+                if (k < 1) animRaf = requestAnimationFrame(tick);
+            })(t0);
+        }
+        function setSim(p) { if (matchSimEl) matchSimEl.textContent = (p == null) ? '' : 'Face match ' + p + '%'; }
+
+        // ===== distance meter =====
+        function setDistance(faceW) {
+            if (!distDot) return;
+            const dMin = MIN_FACE_WIDTH;
+            const dMax = video.videoWidth * MAX_FACE_RATIO;
+            const lo = dMin * 0.5, hi = dMax * 1.15;
+            const zl = clamp01((dMin - lo) / (hi - lo));
+            const zr = clamp01((dMax - lo) / (hi - lo));
+            distZone.style.left  = (zl * 100) + '%';
+            distZone.style.width = ((zr - zl) * 100) + '%';
+            distDot.style.display = 'block';
+            distDot.style.left = (clamp01((faceW - lo) / (hi - lo)) * 100) + '%';
+            if (faceW < dMin)      { distText.textContent = '⬆️ Too far — come closer'; distDot.style.background = '#ef4444'; }
+            else if (faceW > dMax) { distText.textContent = '⬇️ Too close — move back'; distDot.style.background = '#ef4444'; }
+            else                   { distText.textContent = '✅ Distance OK';           distDot.style.background = '#10b981'; }
+        }
+        function clearDistance() {
+            if (distDot)  distDot.style.display = 'none';
+            if (distText) distText.textContent = 'Stand in front of the camera';
+        }
+
+        function reset() { resetMatch(); animateTo(0, 150); setSim(null); }
+
+        // ===== status text =====
         let lastHtml = '';
         function show(html) { if (html !== lastHtml) { lastHtml = html; setStatus(html); } }
 
@@ -290,7 +350,7 @@
 
         function say(msg, d) {
             if (DEBUG && d) {
-                const txt = Object.keys(d).map(k => k + '=' + d[k]).join(' ');
+                const txt = Object.keys(d).map(k => k + '=' + esc(d[k])).join(' ');
                 dlog('[kiosk dbg]', msg, JSON.stringify(d));
                 show(msg + '<br><small style="font-size:12px;opacity:.85">' + txt + '</small>');
             } else {
@@ -301,9 +361,11 @@
         // soft failure: a bad frame does not wipe progress until MAX_MISSES in a row
         function soft(msg, d) {
             lastMatch.misses = (lastMatch.misses || 0) + 1;
-            if (lastMatch.misses > MAX_MISSES) resetMatch();
+            if (lastMatch.misses > MAX_MISSES) reset();
             say(msg, d);
         }
+
+        paint(0); clearDistance();
 
         detectionInterval = setInterval(async () => {
             if (isDetecting || !modelsLoaded || !video.videoWidth || actionInProgress) return;
@@ -331,14 +393,14 @@
                 // 1. No face
                 if (faces.length === 0) {
                     target.classList.remove('detected');
-                    resetMatch();
+                    reset(); clearDistance();
                     say('👤 Please look at the camera');
                     return;
                 }
 
                 // 2. Multiple faces
                 if (faces.length > 1) {
-                    resetMatch();
+                    reset(); clearDistance();
                     say('⚠️ Multiple faces detected. Only 1 person allowed.');
                     return;
                 }
@@ -346,6 +408,7 @@
                 const face = faces[0];
                 const box = face.box; // [x, y, w, h]
                 target.classList.add('detected');
+                setDistance(box[2]);
 
                 const realScore = typeof face.real === 'number' ? face.real : 0;
                 const liveScore = typeof face.live === 'number' ? face.live : 0;
@@ -376,19 +439,19 @@
 
                 if (isFake) {
                     drawLabel(ctx, box, 'FAKE DETECTED', '#ef4444');
-                    resetMatch();
-                    say('🚫 Fake face detected (need real ≥ ' + REAL_MIN + ')', base);
+                    reset();
+                    say('🚫 Fake face detected' + need('need real ≥ ' + REAL_MIN), base);
                     return;
                 }
                 if (liveScore < LIVE_MIN) {
                     drawLabel(ctx, box, 'Checking...', '#f59e0b');
-                    soft('👁 Hold still, look at camera (need live ≥ ' + LIVE_MIN + ')', base);
+                    soft('👁 Hold still, look at camera' + need('need live ≥ ' + LIVE_MIN), base);
                     return;
                 }
 
                 // 6. Detector confidence (soft)
                 if (face.boxScore < BOX_SCORE_MIN) {
-                    soft('👤 Poor lighting. Please look straight. (need box ≥ ' + BOX_SCORE_MIN + ')', base);
+                    soft('👤 Poor lighting. Please look straight.' + need('need box ≥ ' + BOX_SCORE_MIN), base);
                     return;
                 }
 
@@ -440,18 +503,18 @@
                     dlog('[Security] Rejected. best =', first ? first.sim.toFixed(3) : 'none');
                     drawLabel(ctx, box, 'Not recognized', '#f59e0b');
                     // same person already tracked and only slightly under threshold:
-                    // skip this frame (NOT added to the average) instead of wiping progress
+                    // skip this frame instead of wiping progress
                     if (first && lastMatch.id === first.meta.id && first.sim >= SIM_MIN - NEAR_MISS) {
                         soft('👤 Hold still...', mdbg);
                     } else {
-                        resetMatch();
-                        say('👤 Face not recognized. (need best ≥ ' + SIM_MIN + ')', mdbg);
+                        reset();
+                        say('👤 Face not recognized.' + need('need best ≥ ' + SIM_MIN), mdbg);
                     }
                     return;
                 }
                 if (second && (first.sim - second.sim) < SIM_MARGIN) {
                     dlog('[Security] Ambiguous. best=' + first.sim.toFixed(3) + ' second=' + second.sim.toFixed(3));
-                    resetMatch();
+                    reset();
                     say('⚠️ Face confused. Look straight.', mdbg);
                     return;
                 }
@@ -469,7 +532,15 @@
                 }
                 lastMatch.misses = 0;
 
-                say('👤 Hold still... ' + lastMatch.count + '/' + HITS_NEEDED, mdbg);
+                // progress steps: 1 hit = 33%, 2 hits = 66%, 3 hits = 100% (HITS_NEEDED = 3)
+                const stepPct = lastMatch.count >= HITS_NEEDED
+                    ? 100
+                    : Math.floor((lastMatch.count * 100) / HITS_NEEDED);
+                const avgSim = lastMatch.sims.reduce((a, b) => a + b, 0) / lastMatch.sims.length;
+
+                animateTo(stepPct, 300);                         // counts 0->33, 33->66, 66->100
+                setSim(Math.round(clamp01(avgSim) * 100));       // shown only for a recognized employee
+                say('👤 Hold still… ' + stepPct + '%', mdbg);
 
                 if (lastMatch.count >= HITS_NEEDED) {
                     const n = lastMatch.embs.length;
@@ -480,16 +551,19 @@
 
                     const m = matchEmployee(avgEmb);
                     const ok = m.first && m.first.meta.id === info.id &&
-                               m.first.sim >= SIM_MIN &&
-                               (!m.second || (m.first.sim - m.second.sim) >= SIM_MARGIN);
+                            m.first.sim >= SIM_MIN &&
+                            (!m.second || (m.first.sim - m.second.sim) >= SIM_MARGIN);
 
                     if (ok) {
                         target.classList.add('matched');
+                        animateTo(100, 200);
+                        say('✅ Verified');
+                        await new Promise(r => setTimeout(r, 350));   // let the user see 100%
                         console.log('[kiosk] client sim =', m.first.sim.toFixed(3), 'id =', info.id);
                         await sendAttendance(info, m.first.sim, avgEmb);
                     } else {
                         console.log('[Security] Averaged match failed. best =', m.first ? m.first.sim.toFixed(3) : 'none');
-                        resetMatch();
+                        reset();
                     }
                 }
             } catch (e) {
@@ -544,7 +618,7 @@
                 case 'already_in':   state = 'info';    icon = 'la-info-circle';        beep(500, 0.2); break;
                 case 'already_out':  state = 'info';    icon = 'la-info-circle';        beep(500, 0.2); break;
                 case 'already_done': state = 'info';    icon = 'la-check-circle';       beep(500, 0.2); break;
-                case 'cooldown':     state = 'info';    icon = 'la-clock';              beep(500, 0.2); break;
+                case 'cooldown':     state = 'info';    icon = 'la-check-circle';       beep(500, 0.2); break;
                 case 'too_soon':     state = 'warning'; icon = 'la-hourglass-half';     beepError(); break;
                 case 'not_in':       state = 'warning'; icon = 'la-exclamation-circle'; beepError(); break;
                 default:             state = 'info';
