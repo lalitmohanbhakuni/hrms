@@ -56,7 +56,7 @@
     // ═══════════════════════════════════════════════════════
     const DEBUG             = true;   // PRODUCTION: set false (it shows scores on screen)
     const MATCH_INTERVAL_MS = 200;
-    const HITS_NEEDED       = 3;      // fresh good frames for the SAME employee
+    const HITS_NEEDED       = 4;      // fresh good frames for the SAME employee
     const SIM_MIN           = 0.70;   // provisional — calibrate!
     const SIM_MARGIN        = 0.06;   // best must beat 2nd-best EMPLOYEE by this
     const NEAR_MISS         = 0.05;   // same person just under SIM_MIN = skip frame, not reset

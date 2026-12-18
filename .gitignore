@@ -24,3 +24,5 @@ logs/
 bug_hunt.py
 payroll_audit.py
 security_audit.py
+django_cache/
+django_cache/
