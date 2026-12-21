@@ -33,6 +33,7 @@ from reportlab.lib.units import inch, cm
 
 from django_ratelimit.decorators import ratelimit
 from django.views.decorators.csrf import csrf_exempt
+from core.utils import get_shift_end_dt
 
 
 
@@ -2900,7 +2901,7 @@ def attendance_report(request):
                     # DO NOT override status_label — the template shows the +Nm badge separately
 
             if att.check_in_time and att.check_out_time and day_shift:
-                shift_end = timezone.make_aware(datetime.combine(att.date, day_shift.end_time))
+                shift_end = get_shift_end_dt(att.date, day_shift)
 
                 if att.check_out_time < shift_end:
                     early_out_days += 1
@@ -3568,31 +3569,38 @@ def employee_attendance_detail(request, user_id):
         _is_holiday  = current_date in holiday_days
 
         if att:
-            # ─── Derive status from times + workflow states ───
-            if att.status in ('Under Review', 'On Leave', 'Incomplete'):
-                status_label = att.status
-            elif att.check_in_time and att.check_out_time:
-                if _is_holiday:
-                    status_label = 'Holiday Work'
-                elif not _is_work_day:
-                    status_label = 'Weekend Work'
-                else:
-                    status_label = 'Present'
-            elif att.check_in_time:
-                if _is_holiday:
-                    status_label = 'Holiday Work'
-                elif not _is_work_day:
-                    status_label = 'Weekend Work'
-                else:
-                    status_label = 'Missing Checkout'
+            # ─── Trust the status clock_out saved (same rule as attendance_report) ───
+            st = (att.status or '').strip()
+
+            if st == 'Absent':
+                status_label = 'Absent'
+            elif st == 'Half-Day':
+                status_label = 'Half Day'
+            elif st == 'Present':
+                status_label = 'Present'
+            elif st == 'Missing Checkout':
+                status_label = 'Missing Checkout'
+            elif st == 'Under Review':
+                status_label = 'Under Review'
+            elif st == 'On Leave':
+                status_label = 'On Leave'
+            elif st == 'Weekend Work':
+                status_label = 'Weekend Work'
+            elif st == 'Holiday Work':
+                status_label = 'Holiday Work'
             else:
+                # Unknown / None / empty → safer to treat as Absent
                 status_label = 'Absent'
 
-            if att.status == 'Half-Day':
-                status_label = 'Half Day'
+            # ─── Context overrides (holiday / weekend / leave) ───
+            if _is_holiday and st not in ('On Leave', 'Under Review'):
+                status_label = 'Holiday Work'
+            elif not _is_work_day and st not in ('On Leave', 'Under Review', 'Holiday Work'):
+                status_label = 'Weekend Work'
 
             if current_date in leave_days and status_label == 'Absent':
                 status_label = 'On Leave'
+
 
             # Format times
             if att.check_in_time:
@@ -3862,11 +3870,15 @@ def attendance_view(request):
         late_minutes = 0
 
         if att:
-            # ✅ Trust the DB status for flagged/flow states
-            if att.status in ('Missing Checkout', 'Under Review',
-                            'On Leave', 'Half-Day', 'Late', 'Early Out'):
-                status = att.status
+            # ✅ Trust the DB status — clock_out already saved the right value
+            st = (att.status or '').strip()
+
+            if st in ('Present', 'Absent', 'Half-Day', 'Missing Checkout',
+                      'Under Review', 'On Leave', 'Late', 'Early Out',
+                      'Weekend Work', 'Holiday Work'):
+                status = st
             elif att.check_in_time and att.check_out_time:
+                # fallback only when DB status is empty/None
                 status = 'Present'
             elif att.check_in_time:
                 status = 'Missing Checkout'
@@ -3889,17 +3901,15 @@ def attendance_view(request):
 
             # Overtime — respects shift's end_time, min_overtime_minutes, and cap
             overtime_seconds = 0
-            if check_in and check_out and employee_shift and employee_shift.overtime_allowed:
-                _shift_end = timezone.make_aware(
-                    datetime.combine(check_in.date(), employee_shift.end_time)
-                )
+            if check_in and check_out and day_shift and day_shift.overtime_allowed:
+                _shift_end = get_shift_end_dt(current_date, day_shift)
                 if check_out > _shift_end:
                     _raw_ot_min = int((check_out - _shift_end).total_seconds() // 60)
-                    _min_ot = int(getattr(employee_shift, 'min_overtime_minutes', 0) or 0)
+                    _min_ot = int(getattr(day_shift, 'min_overtime_minutes', 0) or 0)
                     if _raw_ot_min < _min_ot:
                         _raw_ot_min = 0
-                    if _raw_ot_min > 0 and employee_shift.overtime_limit:
-                        _cap = int(employee_shift.overtime_limit * 60)
+                    if _raw_ot_min > 0 and day_shift.overtime_limit:
+                        _cap = int(day_shift.overtime_limit * 60)
                         _raw_ot_min = min(_raw_ot_min, _cap)
                     overtime_seconds = _raw_ot_min * 60
 
