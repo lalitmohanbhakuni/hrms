@@ -2872,22 +2872,25 @@ def attendance_report(request):
         daily_records = []
 
         for att in emp_records.order_by('date'):
-            status_label = 'Present'
-            if att.status == 'Absent':
-                status_label = 'Absent'
-            elif att.status == 'Half-Day':
-                status_label = 'Half Day'
-            elif att.status == 'Missing Checkout':
-                status_label = 'Missing Checkout'
-            elif att.status == 'Under Review':
-                status_label = 'Under Review'
-            elif att.status == 'Weekend Work':
-                status_label = 'Weekend Work'
-            elif att.status == 'Holiday Work':
-                status_label = 'Holiday Work'
+            st = (att.status or '').strip()
 
-            if any(start <= att.date <= end for l in emp_leaves for start, end in [(max(l.start_date, first_day), min(l.end_date, end_date))]):
-                status_label = 'On Leave'
+            # 1. Check-in exists, no check-out → ALWAYS Missing Checkout
+            if att.check_in_time and not att.check_out_time:
+                status_label = 'Missing Checkout'
+            # 2. Flow states that always override
+            elif st in ('Under Review', 'On Leave'):
+                status_label = st
+            # 3. Both times exist → trust DB (clock_out saved it)
+            elif att.check_in_time and att.check_out_time:
+                if st == 'Half-Day':
+                    status_label = 'Half Day'
+                elif st in ('Present', 'Absent', 'Weekend Work', 'Holiday Work'):
+                    status_label = st
+                else:
+                    status_label = 'Present'
+            # 4. No check-in at all
+            else:
+                status_label = 'Absent' if st == 'Absent' or not st else st
 
             # ─── Historical shift for this attendance row ───
             day_shift = att.shift if att.shift else shift
@@ -3569,28 +3572,34 @@ def employee_attendance_detail(request, user_id):
         _is_holiday  = current_date in holiday_days
 
         if att:
-            # ─── Trust the status clock_out saved (same rule as attendance_report) ───
             st = (att.status or '').strip()
 
-            if st == 'Absent':
-                status_label = 'Absent'
-            elif st == 'Half-Day':
-                status_label = 'Half Day'
-            elif st == 'Present':
-                status_label = 'Present'
-            elif st == 'Missing Checkout':
+            # 1. Flow states that always override
+            if st in ('Under Review', 'On Leave', 'Incomplete'):
+                status_label = st
+            # 2. Check-in exists, no check-out → ALWAYS Missing Checkout
+            elif att.check_in_time and not att.check_out_time:
                 status_label = 'Missing Checkout'
-            elif st == 'Under Review':
-                status_label = 'Under Review'
-            elif st == 'On Leave':
-                status_label = 'On Leave'
-            elif st == 'Weekend Work':
-                status_label = 'Weekend Work'
-            elif st == 'Holiday Work':
-                status_label = 'Holiday Work'
+            # 3. Both check-in and check-out → trust DB (clock_out saved it)
+            elif att.check_in_time and att.check_out_time:
+                if st == 'Half-Day':
+                    status_label = 'Half Day'
+                elif st in ('Present', 'Absent', 'Late', 'Early Out'):
+                    status_label = st
+                else:
+                    status_label = 'Present'
+            # 4. No check-in at all → Absent
             else:
-                # Unknown / None / empty → safer to treat as Absent
                 status_label = 'Absent'
+
+            # Context overrides (holiday / weekend / leave)
+            if _is_holiday and st not in ('On Leave', 'Under Review'):
+                status_label = 'Holiday Work'
+            elif not _is_work_day and st not in ('On Leave', 'Under Review', 'Holiday Work'):
+                status_label = 'Weekend Work'
+
+            if current_date in leave_days and status_label == 'Absent':
+                status_label = 'On Leave'
 
             # ─── Context overrides (holiday / weekend / leave) ───
             if _is_holiday and st not in ('On Leave', 'Under Review'):
@@ -3870,18 +3879,21 @@ def attendance_view(request):
         late_minutes = 0
 
         if att:
-            # ✅ Trust the DB status — clock_out already saved the right value
             st = (att.status or '').strip()
 
-            if st in ('Present', 'Absent', 'Half-Day', 'Missing Checkout',
-                      'Under Review', 'On Leave', 'Late', 'Early Out',
-                      'Weekend Work', 'Holiday Work'):
+            # 1. Flow states that always override
+            if st in ('Under Review', 'On Leave', 'Incomplete'):
                 status = st
-            elif att.check_in_time and att.check_out_time:
-                # fallback only when DB status is empty/None
-                status = 'Present'
-            elif att.check_in_time:
+            # 2. Check-in exists, no check-out → ALWAYS Missing Checkout
+            elif att.check_in_time and not att.check_out_time:
                 status = 'Missing Checkout'
+            # 3. Both check-in and check-out → trust DB status (clock_out saved it)
+            elif att.check_in_time and att.check_out_time:
+                if st in ('Present', 'Absent', 'Half-Day', 'Late', 'Early Out'):
+                    status = st
+                else:
+                    status = 'Present'
+            # 4. No check-in at all → Absent
             else:
                 status = 'Absent'
 
