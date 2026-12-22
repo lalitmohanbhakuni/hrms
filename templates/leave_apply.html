@@ -338,7 +338,7 @@
                             <select name="leave_type" id="leave_type" class="lva-select" required>
                                 <option value="">Select...</option>
                                 {% for item in leave_types %}
-                                    <option value="{{ item.lt.id }}">{{ item.lt.name }} ({{ item.balance }} days)</option>
+                                    <option value="{{ item.lt.id }}">{{ item.lt.name }}{% if item.is_unlimited %} (As per need){% else %} ({{ item.balance }} days){% endif %}</option>
                                 {% endfor %}
                             </select>
                         </div>
@@ -385,6 +385,42 @@
                             <textarea name="reason" id="reason" rows="3" class="lva-textarea" required
                                     placeholder="Describe your reason..."></textarea>
                         </div>
+
+
+                        <!-- ↓↓↓ NEW — Notify Employees ↓↓↓ -->
+                        <div class="lva-field full">
+                            <label for="notifySearchInput" class="lva-label">
+                                <i class="las la-bell"></i> Notify Employees
+                                <span class="lva-hint">Optional — search by name</span>
+                            </label>
+
+                            <div style="position:relative;">
+                                <input type="text"
+                                    id="notifySearchInput"
+                                    class="lva-input"
+                                    placeholder="Type employee name (min 2 chars)..."
+                                    autocomplete="off">
+
+                                <div id="notifyDropdown"
+                                    style="display:none; position:absolute; left:0; right:0; top:100%;
+                                            background:#fff; border:1px solid #e2e8f0; border-radius:8px;
+                                            max-height:240px; overflow:auto; z-index:9999; margin-top:4px;
+                                            box-shadow:0 4px 12px rgba(0,0,0,0.1);">
+                                </div>
+                            </div>
+
+                            <!-- Selected employees chips -->
+                            <div id="notifySelectedChips" style="margin-top:8px;"></div>
+
+                            <!-- Hidden inputs — submitted with form -->
+                            <div id="notifyHiddenInputs"></div>
+
+                            <small class="lva-hint" style="display:block; margin-top:4px; color:#64748b;">
+                                Selected employees will receive a notification about your leave.
+                            </small>
+                        </div>
+                        <!-- ↑↑↑ END NEW ↑↑↑ -->
+                        
 
                         <!-- Actions -->
                         <div class="lva-foot">
@@ -484,5 +520,130 @@ document.addEventListener('DOMContentLoaded', function () {
     }
 });
 </script>
+
+<script>
+(function() {
+    var searchInput = document.getElementById('notifySearchInput');
+    var dropdown    = document.getElementById('notifyDropdown');
+    var chipsWrap   = document.getElementById('notifySelectedChips');
+    var hiddenWrap  = document.getElementById('notifyHiddenInputs');
+    var selected    = {};  // id → {id, full_name}
+    var timer;
+
+    if (!searchInput) return;
+
+    // ── Debounced search ──
+    searchInput.addEventListener('input', function() {
+        clearTimeout(timer);
+        var q = this.value.trim();
+        if (q.length < 2) {
+            dropdown.style.display = 'none';
+            return;
+        }
+        timer = setTimeout(function() {
+            fetch('/api/employee-search/?q=' + encodeURIComponent(q))
+                .then(function(r) { return r.json(); })
+                .then(function(data) {
+                    renderDropdown(data || []);
+                })
+                .catch(function() {
+                    dropdown.style.display = 'none';
+                });
+        }, 250);
+    });
+
+    // ── Render dropdown ──
+    function renderDropdown(results) {
+        // filter out already-selected
+        var filtered = results.filter(function(emp) {
+            return !selected[emp.id];
+        });
+        if (!filtered.length) {
+            dropdown.style.display = 'none';
+            return;
+        }
+        dropdown.innerHTML = '';
+        filtered.forEach(function(emp) {
+            var row = document.createElement('div');
+            row.style.cssText = 'padding:8px 12px; cursor:pointer; border-bottom:1px solid #f1f5f9;';
+            row.innerHTML = '<strong>' + escapeHtml(emp.full_name) + '</strong>' +
+                            (emp.employee_id ? ' <small style="color:#64748b">(' +
+                            escapeHtml(emp.employee_id) + ')</small>' : '');
+            row.addEventListener('mouseenter', function() { this.style.background = '#f8fafc'; });
+            row.addEventListener('mouseleave', function() { this.style.background = '#fff'; });
+            row.addEventListener('click', function() {
+                addChip(emp);
+                searchInput.value = '';
+                dropdown.style.display = 'none';
+            });
+            dropdown.appendChild(row);
+        });
+        dropdown.style.display = 'block';
+    }
+
+    // ── Add chip ──
+    function addChip(emp) {
+        if (selected[emp.id]) return;
+        selected[emp.id] = emp;
+
+        var chip = document.createElement('span');
+        chip.style.cssText = 'display:inline-flex; align-items:center; gap:6px;' +
+                            'background:#eff6ff; color:#1e40af; padding:4px 10px;' +
+                            'border-radius:999px; margin:0 4px 4px 0; font-size:13px;';
+        chip.innerHTML = escapeHtml(emp.full_name) +
+                        ' <span style="cursor:pointer; font-weight:700; font-size:15px;"' +
+                        ' data-id="' + emp.id + '">&times;</span>';
+        chip.querySelector('span').addEventListener('click', function() {
+            removeChip(parseInt(this.dataset.id));
+        });
+        chipsWrap.appendChild(chip);
+
+        rebuildHiddenInputs();
+    }
+
+    // ── Remove chip ──
+    function removeChip(id) {
+        if (!selected[id]) return;
+        delete selected[id];
+        // Remove chip element
+        var spans = chipsWrap.querySelectorAll('span[data-id]');
+        for (var i = 0; i < spans.length; i++) {
+            if (parseInt(spans[i].dataset.id) === id) {
+                spans[i].parentElement.remove();
+                break;
+            }
+        }
+        rebuildHiddenInputs();
+    }
+
+    // ── Rebuild hidden inputs ──
+    function rebuildHiddenInputs() {
+        hiddenWrap.innerHTML = '';
+        Object.keys(selected).forEach(function(id) {
+            var inp = document.createElement('input');
+            inp.type  = 'hidden';
+            inp.name  = 'notify_employees';
+            inp.value = id;
+            hiddenWrap.appendChild(inp);
+        });
+    }
+
+    // ── Close dropdown on outside click ──
+    document.addEventListener('click', function(e) {
+        if (e.target !== searchInput && !dropdown.contains(e.target)) {
+            dropdown.style.display = 'none';
+        }
+    });
+
+    // ── Simple HTML escape ──
+    function escapeHtml(s) {
+        if (!s) return '';
+        return String(s).replace(/[&<>"']/g, function(c) {
+            return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];
+        });
+    }
+})();
+</script>
+
 
 {% endblock %}

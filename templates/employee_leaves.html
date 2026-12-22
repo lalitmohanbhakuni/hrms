@@ -71,7 +71,41 @@
 
             <div class="row g-3">
                 {% for item in leave_balance %}
-                    <div class="col-12 col-md-6 col-lg-4">
+                <div class="col-12 col-md-6 col-lg-4">
+                    {% if item.is_unlimited %}
+                        {# ── UNLIMITED (Leave Without Pay etc.) — "As per need" ── #}
+                        <div class="mlv-balance">
+                            <div class="mlv-balance-hd">
+                                <h6 class="mlv-balance-name">{{ item.leave_type.name }}</h6>
+                                <span class="mlv-left-pill ok">
+                                    As per need
+                                </span>
+                            </div>
+
+                            <div class="mlv-balance-visual">
+                                <span class="mlv-balance-big" style="font-size: 1.1rem;">As per need</span>
+                                <span class="mlv-balance-of" style="display:block; margin-top:4px;">
+                                    No balance limit
+                                </span>
+                            </div>
+
+                            <div class="mlv-balance-foot" style="margin-top: 14px;">
+                                <div class="mlv-balance-foot-item">
+                                    <span class="mlv-balance-foot-label">Total</span>
+                                    <span class="mlv-balance-foot-value">∞</span>
+                                </div>
+                                <div class="mlv-balance-foot-item used">
+                                    <span class="mlv-balance-foot-label">Used</span>
+                                    <span class="mlv-balance-foot-value">{{ item.used }}</span>
+                                </div>
+                                <div class="mlv-balance-foot-item pending">
+                                    <span class="mlv-balance-foot-label">Pending</span>
+                                    <span class="mlv-balance-foot-value">{{ item.pending }}</span>
+                                </div>
+                            </div>
+                        </div>
+                    {% else %}
+                        {# ── NORMAL leave type — original ── #}
                         <div class="mlv-balance
                             {% if item.available <= 2 %}danger
                             {% elif item.available <= 5 %}warning{% endif %}">
@@ -111,8 +145,9 @@
                             </div>
 
                         </div>
-                    </div>
-                {% empty %}
+                    {% endif %}
+                </div>
+            {% empty %}
                     <div class="col-12">
                         <div class="mlv-empty">
                             <div class="mlv-empty-ico"><i class="las la-inbox"></i></div>

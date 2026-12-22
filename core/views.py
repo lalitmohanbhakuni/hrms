@@ -466,26 +466,25 @@ def dashboard(request):
     pending_leaves = LeaveRequest.objects.filter(user=user, status='Pending').count()
 
     # ---------- Leave Balance ----------
+    from .utils import get_leave_balance
     leave_types = get_company_filtered(request, LeaveType.objects.filter(is_active=True))
     leave_balance = []
     total_available = 0
     total_used = 0
     total_pending = 0
     for lt in leave_types:
-        approved = LeaveRequest.objects.filter(user=user, leave_type=lt, status='Approved')
-        used = sum(req.get_duration() for req in approved)
-        pending = LeaveRequest.objects.filter(user=user, leave_type=lt, status='Pending')
-        pending_days = sum(req.get_duration() for req in pending)
-        available = lt.days_allowed - used
-        total_available += available
-        total_used += used
-        total_pending += pending_days
+        _bal = get_leave_balance(user, lt)
+        total_available += _bal['available'] or 0        # None → 0 for unlimited types
+        total_used      += _bal['used'] or 0
+        total_pending   += _bal['pending'] or 0
         leave_balance.append({
-            'leave_type': lt,
-            'total': lt.days_allowed,
-            'used': used,
-            'pending': pending_days,
-            'available': available,
+            'leave_type':   lt,
+            'total':        _bal['total'],
+            'used':         _bal['used'],
+            'pending':      _bal['pending'],
+            'available':    _bal['available'],
+            'carried_in':   _bal['carried_in'],
+            'is_unlimited': _bal['is_unlimited'],
         })
 
     selected_employee = user
@@ -1512,37 +1511,36 @@ def clock_out(request):
     
     if shift:
         # ═══════════════════════════════════════════════════
-        #  HALF-DAY CHECK (Dynamic & Fixed)
+        #  STATUS: Present / Half-Day / Absent
+        #  Rule:
+        #    worked >= (min_required - grace)  → Present
+        #    worked >=  min_required / 2       → Half-Day
+        #    worked <   min_required / 2       → Absent
         # ═══════════════════════════════════════════════════
         worked_mins = interval.total_seconds() / 60
         grace_mins = float(shift.grace_period or 0)
-        
-        # Shift ka required time nikaalo (Handle both Hours and Minutes)
-        min_required_mins = float(shift.min_working_hours or 480)
-        if min_required_mins < 24: 
-            min_required_mins = min_required_mins * 60  # Agar hours me save hai toh mins me badlo
 
-        effective_mins = worked_mins + grace_mins
-        
-        # 1. Agar 30 minute se kam kaam kiya = Absent
-        if worked_mins < 30:
+        # required time — handle both hours and minutes in DB
+        min_required_mins = float(shift.min_working_hours or 480)
+        if min_required_mins < 24:
+            min_required_mins = min_required_mins * 60
+
+        # thresholds
+        present_threshold = min_required_mins - grace_mins
+        half_threshold    = min_required_mins / 2
+
+        if worked_mins < half_threshold:
+            # less than half the shift → Absent
             is_half_day = False
             final_status = 'Absent'
-        
-        # 2. Agar required minutes (ya usse 15 min kam) kaam kiya = Present
-        elif effective_mins >= (min_required_mins - 15):
-            is_half_day = False
-            final_status = 'Present'
-            
-        # 3. Agar aadhe time se zyada kaam kiya = Half-Day
-        elif effective_mins >= (min_required_mins / 2):
+        elif worked_mins < present_threshold:
+            # half or more, but not enough for Present → Half-Day
             is_half_day = True
             final_status = 'Half-Day'
-            
-        # 4. Agar aadhe time se bhi kam kaam kiya = Absent
         else:
+            # reached (min_required - grace) → Present
             is_half_day = False
-            final_status = 'Absent'
+            final_status = 'Present'
 
         
         from .utils import get_shift_end_dt
@@ -2038,19 +2036,19 @@ def employee_detail(request, user_id):
     _implicit_absent = max(0, total_days - _non_absent)
     absent = explicit_absent + _implicit_absent
     
+    from .utils import get_leave_balance
     leave_types = LeaveType.objects.filter(is_active=True, company=profile.company)
     leave_balance = []
     for lt in leave_types:
-        approved = LeaveRequest.objects.filter(user=employee_user, leave_type=lt, status='Approved')
-        used = sum(req.get_duration() for req in approved)
-        pending = LeaveRequest.objects.filter(user=employee_user, leave_type=lt, status='Pending')
-        pending_days = sum(req.get_duration() for req in pending)
+        _bal = get_leave_balance(employee_user, lt)
         leave_balance.append({
-            'leave_type': lt,
-            'total': lt.days_allowed,
-            'used': used,
-            'pending': pending_days,
-            'available': lt.days_allowed - used,
+            'leave_type':   lt,
+            'total':        _bal['total'],
+            'used':         _bal['used'],
+            'pending':      _bal['pending'],
+            'available':    _bal['available'],
+            'carried_in':   _bal['carried_in'],
+            'is_unlimited': _bal['is_unlimited'],
         })
     
     context = {
@@ -2109,10 +2107,22 @@ def leave_type_create(request):
                     from .models import Company
                     company = Company.objects.filter(id=company_id).first()
             
+            # ── carry-forward fields ──
+            _cf_max_raw = request.POST.get('max_carry_forward')
+            _cf_max = None
+            try:
+                _cf_max = int(_cf_max_raw) if _cf_max_raw and _cf_max_raw.strip() else None
+            except (ValueError, TypeError):
+                _cf_max = None
+
             LeaveType.objects.create(
                 name=name,
                 days_allowed=days,
-                company=company,   # ✅ Auto-assign company
+                company=company,
+                is_paid='is_paid' in request.POST,
+                carry_forward='carry_forward' in request.POST,
+                max_carry_forward=_cf_max,
+                is_unlimited='is_unlimited' in request.POST,
             )
             messages.success(request, 'Leave type created.')
             return redirect('leave_type_list')
@@ -2143,12 +2153,25 @@ def leave_type_edit(request, pk):
             return redirect('leave_type_list')
     
     if request.method == 'POST':
+        # ── carry-forward fields ──
+        _cf_max_raw = request.POST.get('max_carry_forward')
+        _cf_max = None
+        try:
+            _cf_max = int(_cf_max_raw) if _cf_max_raw and _cf_max_raw.strip() else None
+        except (ValueError, TypeError):
+            _cf_max = None
+
         leave_type.name = request.POST.get('name')
         leave_type.days_allowed = request.POST.get('days_allowed')
         leave_type.is_active = 'is_active' in request.POST
+        leave_type.is_paid = 'is_paid' in request.POST
+        leave_type.carry_forward = 'carry_forward' in request.POST
+        leave_type.max_carry_forward = _cf_max
+        leave_type.is_unlimited = 'is_unlimited' in request.POST 
         leave_type.save()
         messages.success(request, 'Leave type updated.')
         return redirect('leave_type_list')
+        
     return render(request, 'leave_type_form.html', {'action': 'Edit', 'leave_type': leave_type})
 
 
@@ -2271,12 +2294,14 @@ def employee_leaves(request):
     for lt in leave_types:
         info = get_leave_balance(user, lt)
         leave_balance.append({
-            'leave_type': lt,
-            'total':      info['total'],
-            'used':       info['used'],
-            'pending':    info['pending'],
-            'late_used':  info['late_used'],
-            'available':  info['available'],
+            'leave_type':   lt,
+            'total':        info['total'],
+            'used':         info['used'],
+            'pending':      info['pending'],
+            'late_used':    info['late_used'],
+            'available':    info['available'],
+            'carried_in':   info['carried_in'],       # ← ADD
+            'is_unlimited': info['is_unlimited'],     # ← ADD
         })
 
     filter_status = request.GET.get('filter', 'all')
@@ -2379,17 +2404,16 @@ def leave_apply(request):
             messages.error(request, 'Please fill in all required fields.')
             return redirect('leave_apply')
 
+        from .utils import get_leave_balance
         leave_type = get_object_or_404(LeaveType, id=leave_type_id)
-        used = sum(req.get_duration() for req in LeaveRequest.objects.filter(
-            user=request.user, leave_type=leave_type, status='Approved'
-        ))
-        pending = sum(req.get_duration() for req in LeaveRequest.objects.filter(
-            user=request.user, leave_type=leave_type, status='Pending'
-        ))
-        total = leave_type.days_allowed
-        available = total - used
+        _bal = get_leave_balance(request.user, leave_type)
+        available = _bal['available']
+        is_unlimited = _bal.get('is_unlimited', False)
+
         requested_days = 0.5 if is_half_day else (date.fromisoformat(end_date) - date.fromisoformat(start_date)).days + 1
-        if requested_days > available:
+
+        # ✅ FIX 1 — skip balance check when unlimited (available is None)
+        if not is_unlimited and requested_days > available:
             messages.error(request, f'You only have {available} days available for {leave_type.name}.')
             return redirect('leave_apply')
 
@@ -2444,6 +2468,43 @@ def leave_apply(request):
             obj=leave_request,
             related_type='leaverequest',
         )
+        # ─── NEW: notify employees selected in "Notify Employees" field ───
+        notify_ids = request.POST.getlist('notify_employees')
+        if notify_ids:
+            from django.contrib.auth.models import User as _User
+            from .models import Notification
+
+            notified_users = _User.objects.filter(
+                id__in=notify_ids,
+                profile__company=company,
+                is_active=True,
+                profile__terminated_at__isnull=True,
+            ).exclude(id=request.user.id)
+
+            if notified_users.exists():
+                leave_request.notify_employees.set(notified_users)
+
+                for _u in notified_users:
+                    try:
+                        _sd_fmt = date.fromisoformat(str(start_date)).strftime('%d %b')
+                        _ed_fmt = date.fromisoformat(str(end_date)).strftime('%d %b %Y')
+                    except (ValueError, TypeError):
+                        _sd_fmt, _ed_fmt = start_date, end_date
+
+                    Notification.objects.create(
+                        user=_u,
+                        company=company,
+                        message=(
+                            f"{full_name} ({emp_id}) has applied for "
+                            f"{leave_type.name} from {_sd_fmt} to {_ed_fmt}. "
+                            f"You've been notified about this leave."
+                        ),
+                        notification_type='info',
+                        related_object_type='leaverequest',
+                        related_object_id=leave_request.id,
+                        is_read=False,
+                    )
+
 
         if self_approved:
             messages.success(
@@ -2455,8 +2516,7 @@ def leave_apply(request):
 
         return redirect('employee_leaves')
 
-
-    # ✅ Company-filtered leave types
+    # ── GET: show the form ──
     leave_types = get_company_filtered(
         request,
         LeaveType.objects.filter(is_active=True)
@@ -2467,14 +2527,23 @@ def leave_apply(request):
     leave_types_with_balance = []
     for lt in leave_types:
         try:
-            bal = get_leave_balance(request.user, lt)['available']
+            _bal = get_leave_balance(request.user, lt)
+            bal = _bal['available']
+            is_unlimited = _bal.get('is_unlimited', False)
         except Exception:
             bal = lt.days_allowed or 0
-        leave_types_with_balance.append({'lt': lt, 'balance': bal})
+            is_unlimited = False
+
+        # ✅ FIX 2 — pass is_unlimited to the template
+        leave_types_with_balance.append({
+            'lt': lt,
+            'balance': bal,
+            'is_unlimited': is_unlimited,
+        })
+
     return render(request, 'leave_apply.html', {
         'leave_types': leave_types_with_balance,
     })
-
 
 # ---------- Admin Leave Approvals ----------
 @login_required
@@ -3556,7 +3625,6 @@ def employee_attendance_detail(request, user_id):
         current_date = date(year, month, day)
         att = att_dict.get(current_date)
         day_shift = att.shift if (att and att.shift) else shift
-        # day_shift = att.shift if (att and att.shift) else employee_shift
 
         in_time   = '--:--'
         out_time  = '--:--'
@@ -3600,16 +3668,6 @@ def employee_attendance_detail(request, user_id):
 
             if current_date in leave_days and status_label == 'Absent':
                 status_label = 'On Leave'
-
-            # ─── Context overrides (holiday / weekend / leave) ───
-            if _is_holiday and st not in ('On Leave', 'Under Review'):
-                status_label = 'Holiday Work'
-            elif not _is_work_day and st not in ('On Leave', 'Under Review', 'Holiday Work'):
-                status_label = 'Weekend Work'
-
-            if current_date in leave_days and status_label == 'Absent':
-                status_label = 'On Leave'
-
 
             # Format times
             if att.check_in_time:
@@ -3663,7 +3721,6 @@ def employee_attendance_detail(request, user_id):
                         total_overtime_minutes += ot_min
                         record_ot_minutes = ot_min
 
-            # ─── Stats ───
             # ─── Stats (strict: only 'Present' counts) ───
             if status_label == 'Present':
                 present += 1
@@ -3796,10 +3853,8 @@ def employee_attendance_detail(request, user_id):
         'holiday_work': holiday_work,
         'present_weighted': present_weighted,
         'absent_weighted':  absent_weighted,
-        
     }
     return render(request, 'employee_attendance_detail.html', context)
-
     
 # ---------- Attendance Module (Dedicated Page) ----------
 def minutes_to_time(minutes):

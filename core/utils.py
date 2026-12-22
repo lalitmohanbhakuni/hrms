@@ -888,30 +888,26 @@ def get_category_usage(user, company, category, year, month):
 
 def get_leave_balance(user, leave_type, year=None):
     """
-    Compute leave balance for one user + leave_type.
+    Compute leave balance for one user + leave_type + year.
 
-    Counts:
-      - Total days allowed
-      - Days used by approved LeaveRequests
-      - Days pending approval
-      - Days absorbed by late-arrival penalties (from LateDeduction ledger)
+    Includes carry-forward:
+        total = days_allowed + carried_forward_in (from LeaveBalance row)
+        used  = approved leaves whose start_date is in `year`
+        pending = pending leaves whose start_date is in `year`
+        late_used = late-arrival penalties absorbed (year-scoped, as before)
+        available = total - used - late_used
 
-    Returns dict:
-        total       — days_allowed
-        used        — approved leaves
-        pending     — pending leaves
-        late_used   — days absorbed by late penalties
-        available   — total - used - late_used
+    Returns dict — same keys as before, plus `carried_in`.
     """
     from datetime import date as _date
     from decimal import Decimal
     from django.db.models import Sum
-    from .models import LeaveRequest, LateDeduction
+    from .models import LeaveRequest, LateDeduction, LeaveBalance
 
     if year is None:
         year = _date.today().year
 
-    # ── Comp-Off special case ─────────────────────────────────────
+    # ── Comp-Off special case (unchanged) ─────────────────────
     if leave_type and (leave_type.name or '').strip().lower() == 'comp-off':
         profile = getattr(user, 'profile', None)
         available = get_comp_off_balance(profile) if profile else 0
@@ -921,33 +917,66 @@ def get_leave_balance(user, leave_type, year=None):
             'used':      Decimal('0'),
             'pending':   Decimal('0'),
             'late_used': Decimal('0'),
+            'carried_in': Decimal('0'),
             'available': available,
+            'is_unlimited': False, 
         }
-    # ──────────────────────────────────────────────────────────────
+    # ──────────────────────────────────────────────────────────
 
-    total = Decimal(str(leave_type.days_allowed or 0))
+    # ↓ NEW — Unlimited (LWP) case
+    if getattr(leave_type, 'is_unlimited', False):
+        profile = getattr(user, 'profile', None)
+        approved = LeaveRequest.objects.filter(
+            user=user, leave_type=leave_type, status='Approved',
+            start_date__year=year,
+        )
+        used = sum((Decimal(str(req.get_duration())) for req in approved), Decimal('0'))
+        pending = LeaveRequest.objects.filter(
+            user=user, leave_type=leave_type, status='Pending',
+            start_date__year=year,
+        )
+        pending_days = sum((Decimal(str(req.get_duration())) for req in pending), Decimal('0'))
+        return {
+            'total':        Decimal('-1'),
+            'used':         used,
+            'pending':      pending_days,
+            'late_used':    Decimal('0'),
+            'carried_in':   Decimal('0'),
+            'available':    None,
+            'is_unlimited': True,
+        }
+    # ───────────────────────────────────────────────
 
-    # ── Approved leaves ──
+
+    profile = getattr(user, 'profile', None)
+
+    # ── carried_forward_in from LeaveBalance (NEW) ──
+    carried_in = Decimal('0')
+    if profile:
+        lb = LeaveBalance.objects.filter(
+            employee=profile, leave_type=leave_type, year=year,
+        ).first()
+        if lb and lb.carried_forward_in:
+            carried_in = Decimal(str(lb.carried_forward_in)).quantize(Decimal('0.01'))
+
+    total = Decimal(str(leave_type.days_allowed or 0)) + carried_in
+
+    # ── Approved leaves — scoped to `year` (BUG FIX) ──
     approved = LeaveRequest.objects.filter(
         user=user, leave_type=leave_type, status='Approved',
+        start_date__year=year,                          # ← NEW
     )
     used = sum((Decimal(str(req.get_duration())) for req in approved), Decimal('0'))
 
-    # ── Pending leaves ──
+    # ── Pending leaves — scoped to `year` (BUG FIX) ──
     pending = LeaveRequest.objects.filter(
         user=user, leave_type=leave_type, status='Pending',
+        start_date__year=year,                          # ← NEW
     )
     pending_days = sum((Decimal(str(req.get_duration())) for req in pending), Decimal('0'))
 
-    # ── Late penalty absorbed (from LateDeduction ledger) ──
-    # Count leave_days from ANY status EXCEPT CANCELLED.
-    #   APPLIED          → full leave deduction
-    #   PENDING_PAYROLL  → partial leave deduction (remainder going to LOP/salary)
-    #   PROCESSED        → permanent
-    #   CANCELLED        → reversed, do NOT count
-    
+    # ── Late penalty absorbed (already year-scoped) ──
     late_used = Decimal('0')
-    profile = getattr(user, 'profile', None)
     if profile:
         late_used = (
             LateDeduction.objects
@@ -966,12 +995,15 @@ def get_leave_balance(user, leave_type, year=None):
     available = (total - used - late_used).quantize(Decimal('0.01'))
 
     return {
-        'total':     total,
-        'used':      used,
-        'pending':   pending_days,
-        'late_used': late_used,
-        'available': available,
+        'total':      total,
+        'used':       used,
+        'pending':    pending_days,
+        'late_used':  late_used,
+        'carried_in': carried_in,        # NEW key
+        'available':  available,
+        'is_unlimited': False,
     }
+
 
 
 def is_weekend_for_shift(date_obj, shift):

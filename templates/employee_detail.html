@@ -306,8 +306,21 @@
                     </thead>
                     <tbody>
                         {% for lb in leave_balance %}
-                            <tr>
-                                <td style="font-weight:600;">{{ lb.leave_type.name }}</td>
+                        <tr>
+                            <td style="font-weight:600;">{{ lb.leave_type.name }}</td>
+
+                            {% if lb.is_unlimited %}
+                                {# ── UNLIMITED (Leave Without Pay etc.) ── #}
+                                <td style="text-align:center; color:#64748b;">
+                                    <span style="font-style:italic; color:#64748b;">As per need</span>
+                                </td>
+                                <td style="text-align:center; color:#64748b;">{{ lb.used }}</td>
+                                <td style="text-align:center; color:#64748b;">{{ lb.pending }}</td>
+                                <td style="text-align:right;">
+                                    <span style="font-style:italic; color:#64748b;">No limit</span>
+                                </td>
+                            {% else %}
+                                {# ── NORMAL leave type ── #}
                                 <td style="text-align:center; color:#64748b;">{{ lb.total }}</td>
                                 <td style="text-align:center; color:#64748b;">{{ lb.used }}</td>
                                 <td style="text-align:center; color:#64748b;">{{ lb.pending }}</td>
@@ -318,8 +331,9 @@
                                         <span class="leave-avail-ok">{{ lb.available }}</span>
                                     {% endif %}
                                 </td>
-                            </tr>
-                        {% endfor %}
+                            {% endif %}
+                        </tr>
+                    {% endfor %}
                     </tbody>
                 </table>
             {% else %}

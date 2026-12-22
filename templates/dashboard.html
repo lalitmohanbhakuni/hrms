@@ -743,7 +743,26 @@
                 {% if leave_balance %}
                     <div class="row g-3">
                         {% for item in leave_balance %}
-                            <div class="col-12 col-md-6 col-lg-4">
+                        <div class="col-12 col-md-6 col-lg-4">
+                            {% if item.is_unlimited %}
+                                {# ── UNLIMITED (e.g. Leave Without Pay) — show "As per need" ── #}
+                                <div class="db-leave">
+                                    <div class="d-flex align-items-start justify-content-between mb-1">
+                                        <h6 class="db-leave-name">{{ item.leave_type.name }}</h6>
+                                        <span class="db-leave-count">As per need</span>
+                                    </div>
+                                    <div class="db-leave-bar">
+                                        <div style="width: 0%;"></div>
+                                    </div>
+                                    <div class="db-leave-foot">
+                                        <span>Used this year: <strong>{{ item.used }}</strong></span>
+                                        {% if item.pending > 0 %}
+                                            <span class="pending"><i class="las la-clock me-1"></i>{{ item.pending }}</span>
+                                        {% endif %}
+                                    </div>
+                                </div>
+                            {% else %}
+                                {# ── NORMAL leave type — original logic ── #}
                                 <div class="db-leave
                                     {% if item.used > item.total %}danger
                                     {% elif item.used > item.total|add:'-3' %}warning{% endif %}">
@@ -753,7 +772,7 @@
                                     </div>
                                     <div class="db-leave-bar">
                                         <div class="{% if item.used > item.total %}danger{% elif item.used > item.total|add:'-3' %}warning{% endif %}"
-                                             style="width: {% if item.total > 0 %}{{ item.used|floatformat:0 }}{% else %}0{% endif %}%;"></div>
+                                            style="width: {% if item.total > 0 %}{{ item.used|floatformat:0 }}{% else %}0{% endif %}%;"></div>
                                     </div>
                                     <div class="db-leave-foot">
                                         <span>Available: <strong>{{ item.available }}</strong></span>
@@ -762,8 +781,9 @@
                                         {% endif %}
                                     </div>
                                 </div>
-                            </div>
-                        {% endfor %}
+                            {% endif %}
+                        </div>
+                    {% endfor %}
                     </div>
                 {% else %}
                     <div class="db-empty">

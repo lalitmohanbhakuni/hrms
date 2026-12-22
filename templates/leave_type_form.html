@@ -289,6 +289,7 @@
     }
 </style>
 
+
 <div class="ltf-wrap">
     <div class="row justify-content-center">
         <div class="col-lg-8">
@@ -297,7 +298,6 @@
             <div class="ltf-hd">
                 <h5 class="ltf-hd-title">
                     <a href="javascript:history.back()" style="text-decoration: none;" class="ltf-hd-ico"><i class="fas fa-arrow-left"></i></a>
-                    <!-- <span class="ltf-hd-ico"><i class="fas fa-tag"></i></span> -->
                     {{ action }} Leave Type
                 </h5>
                 <p class="ltf-hd-sub">
@@ -360,6 +360,58 @@
                                    value="{{ leave_type.days_allowed|default:'' }}"
                                    placeholder="e.g. 12" required>
                         </div>
+                        <!-- ↓↓↓ NEW — Unlimited toggle ↓↓↓ -->
+                        <div class="ltf-field">
+                            <label for="is_unlimited" class="ltf-toggle">
+                                <input type="checkbox" name="is_unlimited" id="is_unlimited"
+                                    class="form-check-input"
+                                    {% if leave_type.is_unlimited %}checked{% endif %}>
+                                <span class="ltf-toggle-label">
+                                    <strong>Unlimited (As per need)</strong>
+                                    <small>No balance limit — employee can apply any number of days. Use for Leave Without Pay.</small>
+                                </span>
+                            </label>
+                        </div>
+
+
+                        <!-- ↓↓↓ NEW — Carry Forward ↓↓↓ -->
+                        <div class="ltf-field">
+                            <label for="carry_forward" class="ltf-toggle">
+                                <input type="checkbox" name="carry_forward" id="carry_forward"
+                                       class="form-check-input"
+                                       {% if leave_type.carry_forward %}checked{% endif %}>
+                                <span class="ltf-toggle-label">
+                                    <strong>Carry Forward</strong>
+                                    <small>Unused days roll into next year. Unchecked = expire on Dec 31.</small>
+                                </span>
+                            </label>
+                        </div>
+
+                        <div class="ltf-field">
+                            <label for="max_carry_forward" class="ltf-label">
+                                <i class="las la-hourglass-half"></i> Max Carry Days
+                                <span class="ltf-hint">Blank = unlimited</span>
+                            </label>
+                            <input type="number" step="1" name="max_carry_forward" id="max_carry_forward"
+                                   class="ltf-input"
+                                   value="{{ leave_type.max_carry_forward|default:'' }}"
+                                   placeholder="e.g. 5">
+                        </div>
+                        <!-- ↑↑↑ END NEW ↑↑↑ -->
+
+                        <!-- ↓↓↓ NEW — Paid toggle ↓↓↓ -->
+                        <div class="ltf-field">
+                            <label for="is_paid" class="ltf-toggle">
+                                <input type="checkbox" name="is_paid" id="is_paid"
+                                       class="form-check-input"
+                                       {% if not leave_type or leave_type.is_paid %}checked{% endif %}>
+                                <span class="ltf-toggle-label">
+                                    <strong>Paid Leave</strong>
+                                    <small>Uncheck for unpaid leave (LOP).</small>
+                                </span>
+                            </label>
+                        </div>
+                        <!-- ↑↑↑ END NEW ↑↑↑ -->
 
                         <!-- Active toggle (edit mode only) -->
                         {% if leave_type %}
@@ -391,5 +443,6 @@
         </div>
     </div>
 </div>
+
 
 {% endblock %}

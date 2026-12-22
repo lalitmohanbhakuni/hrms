@@ -319,23 +319,27 @@
                                             {% endif %}
                                         {% endfor %}
 
-                                        {# ─── Leave Requests (from pending_actions context) ─── #}
-                                        {% for leave in pending_actions %}
-                                            <div class="notification-item" data-leave-id="{{ leave.id }}">
-                                                <div class="icon action"><i class="las la-clock"></i></div>
-                                                <div class="content">
-                                                    <div class="message">
-                                                        <strong>{{ leave.user.username }}</strong> requested
-                                                        <span class="fw-semibold">{{ leave.leave_type.name }}</span>
-                                                        <span class="text-muted">({{ leave.start_date|date:"d M" }} - {{ leave.end_date|date:"d M" }})</span>
+                                        {# ─── Leave Requests (from notifications) ─── #}
+                                        {% for notif in notifications %}
+                                            {% if notif.notification_type == 'action' and not notif.is_read and notif.related_object_type == 'leaverequest' %}
+                                                <div class="notification-item" data-leave-id="{{ notif.related_object_id }}">
+                                                    <div class="icon action"><i class="las la-clock"></i></div>
+                                                    <div class="content">
+                                                        <div class="message">{{ notif.message }}</div>
+                                                        <div class="action-buttons">
+                                                            <a href="{% url 'leave_approve' notif.related_object_id %}?next={{ request.path }}"
+                                                               class="btn btn-sm btn-success">
+                                                                <i class="fas fa-check me-1"></i> Approve
+                                                            </a>
+                                                            <a href="{% url 'leave_reject' notif.related_object_id %}?next={{ request.path }}"
+                                                               class="btn btn-sm btn-danger">
+                                                                <i class="fas fa-times me-1"></i> Reject
+                                                            </a>
+                                                        </div>
+                                                        <div class="timestamp">{{ notif.created_at|date:"d M Y, H:i" }}</div>
                                                     </div>
-                                                    <div class="action-buttons">
-                                                        <a href="{% url 'leave_approve' leave.id %}?next={{ request.path }}" class="btn btn-sm btn-success">Approve</a>
-                                                        <a href="{% url 'leave_reject' leave.id %}?next={{ request.path }}" class="btn btn-sm btn-danger">Reject</a>
-                                                    </div>
-                                                    <div class="timestamp">Applied {{ leave.applied_on|date:"d M Y, H:i" }}</div>
                                                 </div>
-                                            </div>
+                                            {% endif %}
                                         {% endfor %}
 
                                         {# ─── Empty state ─── #}

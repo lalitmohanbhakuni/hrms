@@ -158,8 +158,25 @@ class LeaveType(models.Model):
     name = models.CharField(max_length=50)
     days_allowed = models.DecimalField(max_digits=5, decimal_places=1, default=0)
     is_active = models.BooleanField(default=True)
-    is_paid = models.BooleanField(default=True)  # ✅ NEW - distinguishes paid vs unpaid
+    is_paid = models.BooleanField(default=True)
+
     company = models.ForeignKey(Company, on_delete=models.CASCADE, null=True, blank=True)
+
+    # ↓ NEW — carry-forward support
+    carry_forward = models.BooleanField(
+        default=False,
+        help_text="If True, unused days transfer to the next year (up to max_carry_forward)."
+    )
+    max_carry_forward = models.PositiveIntegerField(
+        null=True, blank=True,
+        help_text="Maximum days to carry. Leave blank = unlimited."
+    )
+    # ↓ NEW — marks "apply as per need" types like LWP
+    is_unlimited = models.BooleanField(
+        default=False,
+        help_text="No balance limit — shows 'As per need'. Use for Leave Without Pay."
+    )
+
 
     class Meta:
         unique_together = ('company', 'name')
@@ -520,6 +537,16 @@ class LeaveRequest(models.Model):
         default=False,
         help_text="True when the requester self-approved as Company Owner.",
     )
+
+    # ↓↓↓ NEW — ये 3 lines add करो ↓↓↓
+    notify_employees = models.ManyToManyField(
+        User,
+        blank=True,
+        related_name='notified_leave_requests',
+        help_text="Other employees to inform about this leave.",
+    )
+    # ↑↑↑ END NEW ↑↑↑
+    
 
     def __str__(self):
         return f"{self.user.username} - {self.leave_type.name} ({self.start_date} to {self.end_date})"
@@ -1666,3 +1693,28 @@ class CompOffCredit(models.Model):
     def __str__(self):
         return f"{self.employee.employee_id} — {self.earned_on} ({self.status})"
         
+
+class LeaveBalance(models.Model):
+    """Per-(employee, leave_type, year) record.
+    Only stores `carried_forward_in` — used/pending/late are computed fresh each time."""
+    employee = models.ForeignKey(
+        'EmployeeProfile', on_delete=models.CASCADE,
+        related_name='leave_balances',
+    )
+    leave_type = models.ForeignKey(
+        LeaveType, on_delete=models.CASCADE,
+        related_name='balances',
+    )
+    year = models.IntegerField(db_index=True)
+    carried_forward_in = models.DecimalField(
+        max_digits=6, decimal_places=2, default=0,
+        help_text="Days carried in from the previous year."
+    )
+
+    class Meta:
+        unique_together = ('employee', 'leave_type', 'year')
+        ordering = ['-year']
+
+    def __str__(self):
+        return f"{self.employee} · {self.leave_type.name} · {self.year} (+{self.carried_forward_in}d)"
+
