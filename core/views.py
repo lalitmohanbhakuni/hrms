@@ -9367,7 +9367,21 @@ def kiosk_clock_api(request):
                 att.state = 'checked_in'
                 if att.status in ('', 'Absent', 'Missing Checkout', None):
                     att.status = _offday_status or 'Present'
-                att.save(update_fields=['check_in_time', 'state', 'status'])
+
+                # ── NEW: set late_minutes on clock-in (matches GPS clock_in) ──
+                _late_now = 0
+                if employee.shift:
+                    try:
+                        from datetime import datetime as _dt
+                        _shift_start_in = timezone.make_aware(_dt.combine(att.date, employee.shift.start_time))
+                        _grace_in = float(employee.shift.grace_period or 0)
+                        if now > _shift_start_in + timedelta(minutes=_grace_in):
+                            _late_now = int((now - _shift_start_in).total_seconds() // 60)
+                    except Exception:
+                        pass
+                att.late_minutes = _late_now
+
+                att.save(update_fields=['check_in_time', 'state', 'status', 'late_minutes'])
 
                 try:
                     from .utils import sync_late_deductions
@@ -9407,10 +9421,72 @@ def kiosk_clock_api(request):
                         'time': timezone.localtime().strftime('%I:%M %p'),
                     }, status=200)
 
+                
                 att.check_out_time = now
                 att.state = 'checked_out'
                 att.total_working_time = now - att.check_in_time
-                att.save(update_fields=['check_out_time', 'state', 'total_working_time'])
+
+                # ── NEW: recompute status based on worked hours (same as GPS clock_out) ──
+                _day_shift = att.shift or employee.shift
+                _preserved_statuses = ('Weekend Work', 'Holiday Work', 'Under Review', 'On Leave')
+
+                if _day_shift and att.status not in _preserved_statuses:
+                    _worked_mins = att.total_working_time.total_seconds() / 60
+                    _min_req = float(_day_shift.min_working_hours or 480)
+                    if _min_req < 24:
+                        _min_req = _min_req * 60
+                    _grace = float(_day_shift.grace_period or 0)
+                    _half = _min_req / 2
+                    _present_thr = _min_req - _grace
+
+                    if _worked_mins < _half:
+                        att.status = 'Absent'
+                        att.is_half_day = False
+                    elif _worked_mins < _present_thr:
+                        att.status = 'Half-Day'
+                        att.is_half_day = True
+                    else:
+                        att.status = 'Present'
+                        att.is_half_day = False
+
+                    # Recompute late_minutes (based on check-in time vs shift start)
+                    try:
+                        from datetime import datetime as _dt
+                        _shift_start_out = timezone.make_aware(_dt.combine(att.date, _day_shift.start_time))
+                        if att.check_in_time > _shift_start_out + timedelta(minutes=_grace):
+                            att.late_minutes = int((att.check_in_time - _shift_start_out).total_seconds() // 60)
+                        else:
+                            att.late_minutes = 0
+                    except Exception:
+                        pass
+
+                    # Recompute early_out + overtime
+                    try:
+                        from .utils import get_shift_end_dt
+                        _shift_end = get_shift_end_dt(att.date, _day_shift)
+                        if _shift_end:
+                            if att.check_out_time < _shift_end:
+                                att.early_out_minutes = int((_shift_end - att.check_out_time).total_seconds() // 60)
+                            else:
+                                att.early_out_minutes = 0
+                            if att.check_out_time > _shift_end and _day_shift.overtime_allowed:
+                                _ot_min = int((att.check_out_time - _shift_end).total_seconds() // 60)
+                                _min_ot = int(getattr(_day_shift, 'min_overtime_minutes', 0) or 0)
+                                if _ot_min >= _min_ot:
+                                    _limit_ot = int((_day_shift.overtime_limit or 0) * 60)
+                                    att.overtime_minutes = min(_ot_min, _limit_ot) if _limit_ot > 0 else _ot_min
+                                else:
+                                    att.overtime_minutes = 0
+                            else:
+                                att.overtime_minutes = 0
+                    except Exception:
+                        pass
+
+                att.save(update_fields=[
+                    'check_out_time', 'state', 'total_working_time',
+                    'status', 'is_half_day', 'late_minutes', 'early_out_minutes', 'overtime_minutes'
+                ])
+
 
                 # Weekend/Holiday comp-off credit
                 if att.status in ('Weekend Work', 'Holiday Work'):
