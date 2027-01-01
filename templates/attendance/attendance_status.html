@@ -437,11 +437,21 @@
     </h5>
 
     <div class="db-month-nav">
-        <a href="?month={{ month|add:'-1' }}&year={% if month == 1 %}{{ year|add:'-1' }}{% else %}{{ year }}{% endif %}">
+        {# Previous month — if January, wrap to December of previous year #}
+        {% if month == 1 %}
+            <a href="?month=12&year={{ year|add:'-1' }}">
+        {% else %}
+            <a href="?month={{ month|add:'-1' }}&year={{ year }}">
+        {% endif %}
             <i class="fas fa-chevron-left"></i>
         </a>
         <span class="current">{{ month }}/{{ year }}</span>
-        <a href="?month={{ month|add:'1' }}&year={% if month == 12 %}{{ year|add:'1' }}{% else %}{{ year }}{% endif %}">
+        {# Next month — if December, wrap to January of next year #}
+        {% if month == 12 %}
+            <a href="?month=1&year={{ year|add:'1' }}">
+        {% else %}
+            <a href="?month={{ month|add:'1' }}&year={{ year }}">
+        {% endif %}
             <i class="fas fa-chevron-right"></i>
         </a>
     </div>

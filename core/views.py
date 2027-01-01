@@ -1517,7 +1517,9 @@ def clock_out(request):
         #    worked >=  min_required / 2       → Half-Day
         #    worked <   min_required / 2       → Absent
         # ═══════════════════════════════════════════════════
-        worked_mins = interval.total_seconds() / 60
+        _in_min = attendance.check_in_time.replace(second=0, microsecond=0)
+        _out_min = now.replace(second=0, microsecond=0)
+        worked_mins = (_out_min - _in_min).total_seconds() / 60
         grace_mins = float(shift.grace_period or 0)
 
         # required time — handle both hours and minutes in DB
@@ -9431,7 +9433,9 @@ def kiosk_clock_api(request):
                 _preserved_statuses = ('Weekend Work', 'Holiday Work', 'Under Review', 'On Leave')
 
                 if _day_shift and att.status not in _preserved_statuses:
-                    _worked_mins = att.total_working_time.total_seconds() / 60
+                    _in_min = att.check_in_time.replace(second=0, microsecond=0)
+                    _out_min = att.check_out_time.replace(second=0, microsecond=0)
+                    _worked_mins = (_out_min - _in_min).total_seconds() / 60
                     _min_req = float(_day_shift.min_working_hours or 480)
                     if _min_req < 24:
                         _min_req = _min_req * 60
