@@ -3920,6 +3920,13 @@ def attendance_view(request):
             leave_days[cur] = True
             cur += timedelta(days=1)
 
+    # ─── Fetch holidays for this month ───
+    holidays = get_company_filtered(
+        request,
+        Holiday.objects.filter(date__gte=first_date, date__lte=last_date)
+    )
+    holiday_days = {h.date: h.name for h in holidays}
+
     all_dates = []
     total_working_hours = 0
     total_in_minutes = 0
@@ -3991,9 +3998,13 @@ def attendance_view(request):
                 total_out_minutes += check_out_local.hour * 60 + check_out_local.minute
 
         else:
-            # ─── No attendance row — check leave / weekend / future ───
+            # ─── No attendance row — check leave / holiday / weekend / future ───
             if current_date in leave_days:
                 status = 'On Leave'
+                check_in = check_out = None
+                work_seconds = overtime_seconds = 0
+            elif current_date in holiday_days:
+                status = 'Holiday'
                 check_in = check_out = None
                 work_seconds = overtime_seconds = 0
             elif is_weekend_for_shift(current_date, employee_shift):
@@ -4008,6 +4019,10 @@ def attendance_view(request):
                 status = 'Absent'
                 check_in = check_out = None
                 work_seconds = overtime_seconds = 0
+
+        # Context override: if it's a holiday, mark Holiday Work
+        if att and current_date in holiday_days and status not in ('On Leave', 'Under Review'):
+            status = 'Holiday Work'
 
         check_in_display = timezone.localtime(check_in).strftime('%I:%M %p') if check_in else '--:--'
         check_out_display = timezone.localtime(check_out).strftime('%I:%M %p') if check_out else '--:--'
